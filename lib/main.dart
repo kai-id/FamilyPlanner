@@ -308,31 +308,54 @@ class _KalenderScreenState extends State<KalenderScreen> {
       final calendarsResult = await _calendarPlugin.retrieveCalendars();
       final calendars = calendarsResult.data ?? [];
 
-      final queryStart = DateTime.now().subtract(const Duration(days: 30));
-      final queryEnd = DateTime.now().add(const Duration(days: 60));
+      // Wichtig für device_calendar auf Android: TZDateTime statt normalem DateTime verwenden
+      final queryStart = TZDateTime.from(
+        DateTime(_selectedDate.year, _selectedDate.month, 1).subtract(const Duration(days: 7)),
+        local,
+      );
+      final queryEnd = TZDateTime.from(
+        DateTime(_selectedDate.year, _selectedDate.month + 1, 1).add(const Duration(days: 7)),
+        local,
+      );
 
       List<Map<String, dynamic>> geladeneTermine = [];
-      int totalFoundInRange = 0;
+      int totalFoundInMonth = 0;
+      List<String> calNames = [];
 
       for (var cal in calendars) {
         if (cal.id == null) continue;
+        calNames.add('${cal.name ?? "?"}(${cal.accountName ?? ""})');
+
         final eventsResult = await _calendarPlugin.retrieveEvents(
           cal.id!,
           RetrieveEventsParams(startDate: queryStart, endDate: queryEnd),
         );
 
         final events = eventsResult.data ?? [];
-        totalFoundInRange += events.length;
+        totalFoundInMonth += events.length;
 
         for (var event in events) {
           final start = event.start;
           if (start == null) continue;
 
-          final localStart = start.toLocal();
           final isAllDay = event.allDay ?? false;
-          final matchesDay = isAllDay
-              ? _isSameDay(DateTime(start.year, start.month, start.day), _selectedDate)
-              : _isSameDay(localStart, _selectedDate);
+          final localStart = start.toLocal();
+
+          // Prüfen, ob das ausgewählte Datum innerhalb von Start..Ende liegt (wichtig für mehrtägige & ganztägige Termine)
+          final end = event.end ?? start;
+          final dayStart = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 0, 0);
+          final dayEnd = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
+
+          bool matchesDay;
+          if (isAllDay) {
+            final evStartDate = DateTime(start.year, start.month, start.day);
+            final evEndDate = DateTime(end.year, end.month, end.day);
+            matchesDay = _isSameDay(evStartDate, _selectedDate) ||
+                (!dayStart.isBefore(evStartDate) && dayStart.isBefore(evEndDate));
+          } else {
+            matchesDay = _isSameDay(localStart, _selectedDate) ||
+                (localStart.isBefore(dayEnd) && end.toLocal().isAfter(dayStart));
+          }
 
           if (!matchesDay) continue;
 
@@ -353,7 +376,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
       setState(() {
         _phoneTermine = geladeneTermine;
-        _debugText = '${calendars.length} Kalender • $totalFoundInRange Termine gefunden';
+        _debugText = '${calendars.length} Kal. • $totalFoundInMonth im Monat (${calNames.take(2).join(", ")})';
         _isLoading = false;
       });
     } catch (e) {
@@ -519,6 +542,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                     'TERMINE AM ${_selectedDate.day}.${_selectedDate.month}.${_selectedDate.year}',
                     style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
                   ),
+                  const SizedBox(width: 8),
                   Flexible(
                     child: Text(
                       _debugText,
