@@ -213,8 +213,55 @@ class VoiceCommandParser {
       '',
     );
     cleaned = cleaned.replaceFirst(RegExp(r'\s+(auf\s+die\s+einkaufsliste|hinzufügen|bitte)$', caseSensitive: false), '');
-    final parts = cleaned.split(RegExp(r'\s*,\s*|\s+und\s+', caseSensitive: false));
-    return parts
+    cleaned = cleaned.replaceAll(RegExp(r'[.!?]+'), ',');
+
+    final rawParts = cleaned.split(RegExp(r'\s*,\s*|\s+(?:und|sowie)\s+', caseSensitive: false));
+    final bool isEnumeration = rawParts.where((p) => p.trim().isNotEmpty).length >= 2;
+
+    final List<String> result = [];
+    for (final part in rawParts) {
+      final trimmed = part.trim();
+      if (trimmed.isEmpty) continue;
+
+      if (isEnumeration && !trimmed.contains(' ')) {
+        result.add(trimmed);
+      } else if (isEnumeration) {
+        final tokens = trimmed.split(RegExp(r'\s+'));
+        final List<String> subItems = [];
+        String current = '';
+
+        for (int i = 0; i < tokens.length; i++) {
+          final tok = tokens[i];
+          final isNumberOrUnit = RegExp(
+            r'^(\d+([.,]\d+)?|ein|eine|einen|zwei|drei|vier|fünf|sechs|liter|kg|gramm|g|packung|packungen|becher|flasche|flaschen|dose|dosen|stück|bund|netz|tafel|tafeln|glas|gläser)$',
+            caseSensitive: false,
+          ).hasMatch(tok);
+
+          if (current.isEmpty) {
+            current = tok;
+          } else {
+            final lastWord = current.split(' ').last;
+            final prevWasQty = RegExp(
+              r'^(\d+([.,]\d+)?|ein|eine|einen|zwei|drei|vier|fünf|sechs|liter|kg|gramm|g|packung|packungen|becher|flasche|flaschen|dose|dosen|stück|bund|netz|tafel|tafeln|glas|gläser)$',
+              caseSensitive: false,
+            ).hasMatch(lastWord);
+
+            if (prevWasQty && !isNumberOrUnit) {
+              current = '$current $tok';
+            } else {
+              subItems.add(current);
+              current = tok;
+            }
+          }
+        }
+        if (current.isNotEmpty) subItems.add(current);
+        result.addAll(subItems);
+      } else {
+        result.add(trimmed);
+      }
+    }
+
+    return result
         .map((p) => p.trim())
         .where((p) => p.isNotEmpty)
         .map((p) => p[0].toUpperCase() + p.substring(1))
