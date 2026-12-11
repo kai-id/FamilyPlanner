@@ -3,15 +3,21 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const String supabaseUrl = '[https://eaqkxdkssjutwdjijget.supabase.co](https://eaqkxdkssjutwdjijget.supabase.co)';
+const String supabaseUrl = 'https://eaqkxdkssjutwdjijget.supabase.co';
 const String supabasePublishableKey = 'sb_publishable_182FlPjBMpBtaQpb5T5rYA_jJKsqZd7';
+
+String? startupError;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(
-    url: supabaseUrl,
-    anonKey: supabasePublishableKey,
-  );
+  try {
+    await Supabase.initialize(
+      url: supabaseUrl.trim(),
+      anonKey: supabasePublishableKey.trim(),
+    );
+  } catch (e) {
+    startupError = e.toString();
+  }
   runApp(const FamilienApp());
 }
 
@@ -32,7 +38,22 @@ class FamilienApp extends StatelessWidget {
         ),
         useMaterial3: true,
       ),
-      home: const AppStartGate(),
+      home: startupError != null
+          ? Scaffold(
+              body: SafeArea(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24.0),
+                    child: Text(
+                      'Startfehler bei Supabase:\n\n$startupError',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Color(0xFFE56B55), fontSize: 15),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : const AppStartGate(),
     );
   }
 }
@@ -314,9 +335,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
           }).toList();
         });
       }
-    } catch (_) {
-      // Stiller Fallback
-    }
+    } catch (_) {}
   }
 
   Future<void> _loadPhoneCalendars() async {
