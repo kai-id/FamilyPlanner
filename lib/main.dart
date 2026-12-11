@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-const String supabaseUrl = 'https://eaqkxdkssj.supabase.co';
+const String supabaseUrl = 'https://eagkxdkssj.supabase.co';
 const String supabasePublishableKey = 'sb_publishable_182FlPjBMpBtaQpb5T5rYA_jJKsqZd7';
 
 void main() async {
