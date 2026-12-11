@@ -142,7 +142,7 @@ class _SetupScreenState extends State<SetupScreen> {
                 controller: _codeController,
                 textCapitalization: TextCapitalization.characters,
                 decoration: InputDecoration(
-                  labelText: 'Familien-Code (z. B. FAMILIE-KAI)',
+                  labelText: 'Familien-Code (z. B. EISI_10)',
                   filled: true,
                   fillColor: Colors.white,
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
@@ -269,11 +269,19 @@ class _KalenderScreenState extends State<KalenderScreen> {
   String _debugText = 'Lade...';
 
   List<Map<String, dynamic>> _phoneTermine = [];
+  List<Map<String, dynamic>> _cloudTermine = [];
 
   @override
   void initState() {
     super.initState();
-    _loadPhoneCalendars();
+    _refreshAll();
+  }
+
+  Future<void> _refreshAll() async {
+    await Future.wait([
+      _loadPhoneCalendars(),
+      _loadCloudTermine(),
+    ]);
   }
 
   bool _isSameDay(DateTime a, DateTime b) {
@@ -282,6 +290,33 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
   String _formatDateIso(DateTime d) {
     return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _loadCloudTermine() async {
+    try {
+      final dateIso = _formatDateIso(_selectedDate);
+      final data = await _supabase
+          .from('familien_termine')
+          .select()
+          .eq('familie_code', widget.familieCode)
+          .eq('datum', dateIso);
+
+      final rows = List<Map<String, dynamic>>.from(data);
+      if (mounted) {
+        setState(() {
+          _cloudTermine = rows.map((row) => {
+            'id': row['id'],
+            'titel': row['titel'] ?? '',
+            'zeit': '${row['uhrzeit'] ?? ''} • ${row['person'] ?? 'Familie'} (Geteilt)',
+            'farbe': const Color(0xFFFAEDD0),
+            'punkt': const Color(0xFFE5A93C),
+            'isCloud': true,
+          }).toList();
+        });
+      }
+    } catch (_) {
+      // Stiller Fallback, falls offline
+    }
   }
 
   Future<void> _loadPhoneCalendars() async {
@@ -327,7 +362,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
         String zeitText;
 
         if (isAllDay) {
-          // Ganztägige Termine speichert Android in UTC-Mitternacht
           final utcStart = DateTime.fromMillisecondsSinceEpoch(beginMs, isUtc: true);
           final utcEnd = DateTime.fromMillisecondsSinceEpoch(endMs, isUtc: true);
           final evStartDate = DateTime(utcStart.year, utcStart.month, utcStart.day);
@@ -397,6 +431,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   'uhrzeit': zeitController.text.trim().isEmpty ? 'Ganztägig' : zeitController.text.trim(),
                   'person': widget.meinName,
                 });
+                await _loadCloudTermine();
               }
             },
             child: const Text('Für alle speichern', style: TextStyle(color: Colors.black87)),
@@ -410,7 +445,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   Widget build(BuildContext context) {
     final daysInMonth = DateUtils.getDaysInMonth(_selectedDate.year, _selectedDate.month);
     const monate = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
-    final dateIso = _formatDateIso(_selectedDate);
+    final alleTermine = [..._cloudTermine, ..._phoneTermine];
 
     return Stack(
       children: [
@@ -435,7 +470,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.refresh_rounded, size: 22),
-                        onPressed: _loadPhoneCalendars,
+                        onPressed: _refreshAll,
                       ),
                     ],
                   ),
@@ -473,7 +508,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   GestureDetector(
                     onTap: () {
                       setState(() => _selectedDate = DateTime.now());
-                      _loadPhoneCalendars();
+                      _refreshAll();
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -495,7 +530,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   return GestureDetector(
                     onTap: () {
                       setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month, day));
-                      _loadPhoneCalendars();
+                      _refreshAll();
                     },
                     child: Container(
                       margin: const EdgeInsets.all(2),
@@ -535,73 +570,50 @@ class _KalenderScreenState extends State<KalenderScreen> {
               ),
               const SizedBox(height: 8),
               Expanded(
-                child: StreamBuilder<List<Map<String, dynamic>>>(
-                  stream: _supabase
-                      .from('familien_termine')
-                      .stream(primaryKey: ['id'])
-                      .eq('familie_code', widget.familieCode),
-                  builder: (context, snapshot) {
-                    final cloudRows = (snapshot.data ?? []).where((row) => row['datum'] == dateIso).toList();
-                    final cloudTermine = cloudRows.map((row) => {
-                      'id': row['id'],
-                      'titel': row['titel'] ?? '',
-                      'zeit': '${row['uhrzeit'] ?? ''} • ${row['person'] ?? 'Familie'} (Geteilt)',
-                      'farbe': const Color(0xFFFAEDD0),
-                      'punkt': const Color(0xFFE5A93C),
-                      'isCloud': true,
-                    }).toList();
-
-                    final alleTermine = [...cloudTermine, ..._phoneTermine];
-
-                    if (_isLoading && alleTermine.isEmpty) {
-                      return const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)));
-                    }
-
-                    if (alleTermine.isEmpty) {
-                      return const Center(
-                        child: Text(
-                          'Keine Termine an diesem Tag.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: Colors.black45, fontSize: 13),
-                        ),
-                      );
-                    }
-
-                    return ListView.builder(
-                      itemCount: alleTermine.length,
-                      itemBuilder: (context, idx) {
-                        final item = alleTermine[idx];
-                        return Container(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                          decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
-                          child: Row(
-                            children: [
-                              Container(width: 8, height: 8, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                child: _isLoading && alleTermine.isEmpty
+                    ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                    : alleTermine.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'Keine Termine an diesem Tag.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.black45, fontSize: 13),
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: alleTermine.length,
+                            itemBuilder: (context, idx) {
+                              final item = alleTermine[idx];
+                              return Container(
+                                margin: const EdgeInsets.only(bottom: 10),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
+                                child: Row(
                                   children: [
-                                    Text(item['titel'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                                    Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                                    Container(width: 8, height: 8, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(item['titel'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                                          Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                                        ],
+                                      ),
+                                    ),
+                                    if (item['isCloud'] == true)
+                                      IconButton(
+                                        icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
+                                        onPressed: () async {
+                                          await _supabase.from('familien_termine').delete().eq('id', item['id']);
+                                          await _loadCloudTermine();
+                                        },
+                                      ),
                                   ],
                                 ),
-                              ),
-                              if (item['isCloud'] == true)
-                                IconButton(
-                                  icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
-                                  onPressed: () async {
-                                    await _supabase.from('familien_termine').delete().eq('id', item['id']);
-                                  },
-                                ),
-                            ],
+                              );
+                            },
                           ),
-                        );
-                      },
-                    );
-                  },
-                ),
               ),
             ],
           ),
@@ -621,6 +633,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   }
 }
 
+// ==================== EINKAUF SCREEN (DIREKTE HTTP-ABFRAGE OHNE ENDLOS-WEBSOCKET) ====================
 class EinkaufScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -635,151 +648,247 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
   final TextEditingController _itemController = TextEditingController();
   final _supabase = Supabase.instance.client;
   String _selectedKategorie = 'Alle';
+  List<Map<String, dynamic>> _items = [];
+  bool _isLoading = true;
+  bool _isSaving = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchItems();
+  }
+
+  Future<void> _fetchItems() async {
+    setState(() {
+      _isLoading = true;
+      _errorText = null;
+    });
+    try {
+      final response = await _supabase
+          .from('einkaufsliste')
+          .select()
+          .eq('familie_code', widget.familieCode)
+          .order('erstellt_am', ascending: false);
+
+      if (mounted) {
+        setState(() {
+          _items = List<Map<String, dynamic>>.from(response);
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorText = 'Verbindungsfehler: $e';
+          _isLoading = false;
+        });
+      }
+    }
+  }
 
   Future<void> _addItem() async {
     final text = _itemController.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _isSaving) return;
     _itemController.clear();
+    setState(() => _isSaving = true);
 
-    await _supabase.from('einkaufsliste').insert({
-      'familie_code': widget.familieCode,
-      'name': text,
-      'info': 'von ${widget.meinName}',
-      'kategorie': _selectedKategorie == 'Alle' ? 'Supermarkt' : _selectedKategorie,
-      'erledigt': false,
+    try {
+      await _supabase.from('einkaufsliste').insert({
+        'familie_code': widget.familieCode,
+        'name': text,
+        'info': 'von ${widget.meinName}',
+        'kategorie': _selectedKategorie == 'Alle' ? 'Supermarkt' : _selectedKategorie,
+        'erledigt': false,
+      });
+      await _fetchItems();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Fehler beim Speichern: $e'), backgroundColor: const Color(0xFFE56B55)),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  Future<void> _toggleItem(Map<String, dynamic> item) async {
+    final bool newState = !(item['erledigt'] == true);
+    setState(() {
+      item['erledigt'] = newState;
     });
+    try {
+      await _supabase
+          .from('einkaufsliste')
+          .update({'erledigt': newState})
+          .eq('id', item['id']);
+    } catch (_) {
+      await _fetchItems();
+    }
+  }
+
+  Future<void> _deleteItem(Map<String, dynamic> item) async {
+    setState(() {
+      _items.removeWhere((i) => i['id'] == item['id']);
+    });
+    try {
+      await _supabase
+          .from('einkaufsliste')
+          .delete()
+          .eq('id', item['id']);
+    } catch (_) {
+      await _fetchItems();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final filtered = _selectedKategorie == 'Alle'
+        ? _items
+        : _items.where((i) => i['kategorie'] == _selectedKategorie).toList();
+    final openCount = _items.where((i) => i['erledigt'] == false).length;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-      child: StreamBuilder<List<Map<String, dynamic>>>(
-        stream: _supabase
-            .from('einkaufsliste')
-            .stream(primaryKey: ['id'])
-            .eq('familie_code', widget.familieCode)
-            .order('erstellt_am', ascending: false),
-        builder: (context, snapshot) {
-          final allItems = snapshot.data ?? [];
-          final filtered = _selectedKategorie == 'Alle'
-              ? allItems
-              : allItems.where((i) => i['kategorie'] == _selectedKategorie).toList();
-          final openCount = allItems.where((i) => i['erledigt'] == false).length;
-
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text('Einkauf.', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B))),
-              Text('$openCount Artikel offen • Live-Sync (${widget.familieCode})', style: const TextStyle(color: Colors.black54, fontSize: 13)),
-              const SizedBox(height: 14),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: ['Alle', 'Supermarkt', 'Drogerie', 'Bäcker'].map((kat) {
-                    final active = _selectedKategorie == kat;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(kat),
-                        selected: active,
-                        selectedColor: const Color(0xFFE5DFD3),
-                        backgroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                        onSelected: (_) => setState(() => _selectedKategorie = kat),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Expanded(
-                child: !snapshot.hasData
-                    ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
-                    : filtered.isEmpty
-                        ? const Center(child: Text('Noch keine Artikel auf der Liste.', style: TextStyle(color: Colors.black45)))
-                        : ListView.builder(
-                            itemCount: filtered.length,
-                            itemBuilder: (context, index) {
-                              final item = filtered[index];
-                              final isDone = item['erledigt'] == true;
-                              return Container(
-                                margin: const EdgeInsets.only(bottom: 8),
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
-                                child: Row(
-                                  children: [
-                                    GestureDetector(
-                                      onTap: () async {
-                                        await _supabase
-                                            .from('einkaufsliste')
-                                            .update({'erledigt': !isDone})
-                                            .eq('id', item['id']);
-                                      },
-                                      child: Icon(
-                                        isDone ? Icons.check_circle : Icons.radio_button_unchecked,
-                                        color: isDone ? Colors.brown.shade300 : Colors.black45,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            item['name'] ?? '',
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.w600,
-                                              decoration: isDone ? TextDecoration.lineThrough : null,
-                                              color: isDone ? Colors.black38 : Colors.black87,
-                                            ),
-                                          ),
-                                          if ((item['info'] ?? '').toString().isNotEmpty)
-                                            Text(item['info'], style: const TextStyle(fontSize: 11, color: Colors.black45)),
-                                        ],
-                                      ),
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(Icons.delete_outline, size: 20, color: Colors.black38),
-                                      onPressed: () async {
-                                        await _supabase
-                                            .from('einkaufsliste')
-                                            .delete()
-                                            .eq('id', item['id']);
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _itemController,
-                        onSubmitted: (_) => _addItem(),
-                        decoration: const InputDecoration(hintText: 'Etwas hinzufügen...', border: InputBorder.none),
-                      ),
-                    ),
-                    GestureDetector(
-                      onTap: _addItem,
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: const BoxDecoration(color: Color(0xFFF3D078), shape: BoxShape.circle),
-                        child: const Icon(Icons.add, size: 20, color: Colors.black87),
-                      ),
-                    ),
-                  ],
-                ),
+              IconButton(
+                icon: const Icon(Icons.refresh_rounded, size: 22),
+                onPressed: _fetchItems,
               ),
             ],
-          );
-        },
+          ),
+          Text('$openCount Artikel offen • Code: ${widget.familieCode}', style: const TextStyle(color: Colors.black54, fontSize: 13)),
+          const SizedBox(height: 14),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: ['Alle', 'Supermarkt', 'Drogerie', 'Bäcker'].map((kat) {
+                final active = _selectedKategorie == kat;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(kat),
+                    selected: active,
+                    selectedColor: const Color(0xFFE5DFD3),
+                    backgroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                    onSelected: (_) => setState(() => _selectedKategorie = kat),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Expanded(
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                : _errorText != null
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_errorText!, textAlign: TextAlign.center, style: const TextStyle(color: Color(0xFFE56B55))),
+                            const SizedBox(height: 12),
+                            ElevatedButton(onPressed: _fetchItems, child: const Text('Erneut versuchen')),
+                          ],
+                        ),
+                      )
+                    : RefreshIndicator(
+                        onRefresh: _fetchItems,
+                        child: filtered.isEmpty
+                            ? ListView(
+                                children: const [
+                                  SizedBox(height: 120),
+                                  Center(
+                                    child: Text(
+                                      'Noch keine Artikel auf der Liste.
+Füge unten den ersten Artikel hinzu!',
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(color: Colors.black45),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : ListView.builder(
+                                itemCount: filtered.length,
+                                itemBuilder: (context, index) {
+                                  final item = filtered[index];
+                                  final isDone = item['erledigt'] == true;
+                                  return Container(
+                                    margin: const EdgeInsets.only(bottom: 8),
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14)),
+                                    child: Row(
+                                      children: [
+                                        GestureDetector(
+                                          onTap: () => _toggleItem(item),
+                                          child: Icon(
+                                            isDone ? Icons.check_circle : Icons.radio_button_unchecked,
+                                            color: isDone ? Colors.brown.shade300 : Colors.black45,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                item['name'] ?? '',
+                                                style: TextStyle(
+                                                  fontWeight: FontWeight.w600,
+                                                  decoration: isDone ? TextDecoration.lineThrough : null,
+                                                  color: isDone ? Colors.black38 : Colors.black87,
+                                                ),
+                                              ),
+                                              if ((item['info'] ?? '').toString().isNotEmpty)
+                                                Text(item['info'], style: const TextStyle(fontSize: 11, color: Colors.black45)),
+                                            ],
+                                          ),
+                                        ),
+                                        IconButton(
+                                          icon: const Icon(Icons.delete_outline, size: 20, color: Colors.black38),
+                                          onPressed: () => _deleteItem(item),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _itemController,
+                    onSubmitted: (_) => _addItem(),
+                    decoration: const InputDecoration(hintText: 'Etwas hinzufügen...', border: InputBorder.none),
+                  ),
+                ),
+                GestureDetector(
+                  onTap: _addItem,
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: const BoxDecoration(color: Color(0xFFF3D078), shape: BoxShape.circle),
+                    child: _isSaving
+                        ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black87))
+                        : const Icon(Icons.add, size: 20, color: Colors.black87),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
