@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -110,7 +112,8 @@ class _AppStartGateState extends State<AppStartGate> {
       meinName: _meinName!,
       onReset: () async {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.clear();
+        await prefs.remove('familie_code');
+        await prefs.remove('mein_name');
         setState(() {
           _familieCode = null;
           _meinName = null;
@@ -194,8 +197,89 @@ class _SetupScreenState extends State<SetupScreen> {
   }
 }
 
-// ==================== SPRACH-PARSER FÜR EINKAUF & TERMINE ====================
+// ==================== KI- & OFFLINE-PARSER FÜR SPRACHEINGABE ====================
 class VoiceCommandParser {
+  static Future<Map<String, dynamic>?> parseWithGemini({
+    required String rawText,
+    required String apiKey,
+    required int activeTabIndex,
+  }) async {
+    final now = DateTime.now();
+    const weekdays = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
+    final todayStr = '${weekdays[now.weekday - 1]}, ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final tabHint = activeTabIndex == 0 ? 'Kalender' : 'Einkauf';
+
+    final prompt = '''
+Du bist der Sprach-Assistent einer deutschen Familien-App.
+Aktuelles Datum: $todayStr
+Aktuell geöffneter Tab: $tabHint
+Gesprochener Text: "$rawText"
+
+Analysiere den Text und extrahiere alle Termine und Einkaufsartikel.
+Ein Satz kann sowohl Termine als auch Einkaufsartikel enthalten.
+Regeln:
+- Termine: Berechne das genaue Datum im Format YYYY-MM-DD relativ zum aktuellen Datum ($todayStr). Wenn keine Uhrzeit genannt wurde, nutze "Ganztägig", sonst "HH:MM".
+- Einkäufe: Trenne verschiedene Produkte sauber in einzelne Einträge, behalte aber Mengen (z. B. "2 Liter Milch", "6 Eier") und zusammengehörige Begriffe (z. B. "Saure Sahne", "Griechischer Joghurt") zusammen.
+- Ordne jedem Einkaufsartikel exakt eine dieser Kategorien zu: "Supermarkt", "Drogerie" oder "Bäcker".
+
+Antworte ausschließlich mit validem JSON in exakt diesem Format:
+{
+  "termine": [
+    {"titel": "Kinderarzt", "datum": "YYYY-MM-DD", "uhrzeit": "15:00"}
+  ],
+  "einkauefe": [
+    {"name": "2 Liter Milch", "kategorie": "Supermarkt"}
+  ]
+}
+''';
+
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 10);
+    try {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${Uri.encodeComponent(apiKey.trim())}',
+      );
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'contents': [
+          {
+            'parts': [
+              {'text': prompt}
+            ]
+          }
+        ],
+        'generationConfig': {
+          'temperature': 0.1,
+          'responseMimeType': 'application/json',
+        }
+      }));
+
+      final res = await req.close().timeout(const Duration(seconds: 15));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode != 200) {
+        return {'error': 'HTTP ${res.statusCode}'};
+      }
+
+      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      final candidates = decoded['candidates'] as List<dynamic>?;
+      if (candidates == null || candidates.isEmpty) return null;
+
+      final content = candidates[0]['content'] as Map<String, dynamic>?;
+      final parts = content?['parts'] as List<dynamic>?;
+      if (parts == null || parts.isEmpty) return null;
+
+      String jsonText = (parts[0]['text'] ?? '').toString().trim();
+      jsonText = jsonText.replaceAll(RegExp(r'^```json\s*|\s*```$'), '').trim();
+      final parsed = jsonDecode(jsonText) as Map<String, dynamic>;
+      return parsed;
+    } catch (e) {
+      return {'error': e.toString()};
+    } finally {
+      client.close();
+    }
+  }
+
   static bool isTerminCommand(String raw, int activeTabIndex) {
     final lower = raw.toLowerCase();
     if (lower.startsWith('termin') || lower.contains('kalender')) return true;
@@ -216,49 +300,47 @@ class VoiceCommandParser {
     cleaned = cleaned.replaceAll(RegExp(r'[.!?]+'), ',');
 
     final rawParts = cleaned.split(RegExp(r'\s*,\s*|\s+(?:und|sowie)\s+', caseSensitive: false));
-    final bool isEnumeration = rawParts.where((p) => p.trim().isNotEmpty).length >= 2;
+    final qtyRegex = RegExp(
+      r'^(\d+([.,]\d+)?|ein|eine|einen|zwei|drei|vier|fünf|sechs|sieben|acht|neun|zehn|liter|l|kg|gramm|g|ml|packung|packungen|becher|flasche|flaschen|dose|dosen|stück|bund|netz|tafel|tafeln|glas|gläser|tüte|tüten)$',
+      caseSensitive: false,
+    );
+    final startsUpperRegex = RegExp(r'^[A-ZÄÖÜ]');
 
     final List<String> result = [];
     for (final part in rawParts) {
       final trimmed = part.trim();
       if (trimmed.isEmpty) continue;
 
-      if (isEnumeration && !trimmed.contains(' ')) {
+      if (!trimmed.contains(' ')) {
         result.add(trimmed);
-      } else if (isEnumeration) {
-        final tokens = trimmed.split(RegExp(r'\s+'));
-        final List<String> subItems = [];
-        String current = '';
-
-        for (int i = 0; i < tokens.length; i++) {
-          final tok = tokens[i];
-          final isNumberOrUnit = RegExp(
-            r'^(\d+([.,]\d+)?|ein|eine|einen|zwei|drei|vier|fünf|sechs|liter|kg|gramm|g|packung|packungen|becher|flasche|flaschen|dose|dosen|stück|bund|netz|tafel|tafeln|glas|gläser)$',
-            caseSensitive: false,
-          ).hasMatch(tok);
-
-          if (current.isEmpty) {
-            current = tok;
-          } else {
-            final lastWord = current.split(' ').last;
-            final prevWasQty = RegExp(
-              r'^(\d+([.,]\d+)?|ein|eine|einen|zwei|drei|vier|fünf|sechs|liter|kg|gramm|g|packung|packungen|becher|flasche|flaschen|dose|dosen|stück|bund|netz|tafel|tafeln|glas|gläser)$',
-              caseSensitive: false,
-            ).hasMatch(lastWord);
-
-            if (prevWasQty && !isNumberOrUnit) {
-              current = '$current $tok';
-            } else {
-              subItems.add(current);
-              current = tok;
-            }
-          }
-        }
-        if (current.isNotEmpty) subItems.add(current);
-        result.addAll(subItems);
-      } else {
-        result.add(trimmed);
+        continue;
       }
+
+      final tokens = trimmed.split(RegExp(r'\s+'));
+      final List<String> subItems = [];
+      String current = '';
+
+      for (int i = 0; i < tokens.length; i++) {
+        final tok = tokens[i];
+        if (current.isEmpty) {
+          current = tok;
+          continue;
+        }
+
+        final lastWord = current.split(' ').last;
+        final prevWasQty = qtyRegex.hasMatch(lastWord);
+        final prevWasAdjective = !startsUpperRegex.hasMatch(lastWord) && !prevWasQty;
+        final currIsQty = qtyRegex.hasMatch(tok);
+
+        if ((prevWasQty && !currIsQty) || (prevWasAdjective && !currIsQty)) {
+          current = '$current $tok';
+        } else {
+          subItems.add(current);
+          current = tok;
+        }
+      }
+      if (current.isNotEmpty) subItems.add(current);
+      result.addAll(subItems);
     }
 
     return result
@@ -324,7 +406,7 @@ class VoiceCommandParser {
   }
 }
 
-// ==================== HAUPTNAVIGATION MIT MIKROFON-OVERLAY ====================
+// ==================== HAUPTNAVIGATION MIT MIKROFON & EINSTELLUNGEN ====================
 class MainNavigation extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -349,13 +431,18 @@ class _MainNavigationState extends State<MainNavigation> {
   int _refreshTick = 0;
 
   bool _isListening = false;
+  bool _isAiProcessing = false;
   bool _showVoiceOverlay = false;
   String _liveTranscript = '';
   String _voiceHint = 'Tippe auf das Mikrofon und sprich...';
 
+  bool _aiEnabled = false;
+  String _geminiApiKey = '';
+
   @override
   void initState() {
     super.initState();
+    _loadAiSettings();
     _speechChannel.setMethodCallHandler((call) async {
       if (!mounted) return;
       switch (call.method) {
@@ -365,7 +452,9 @@ class _MainNavigationState extends State<MainNavigation> {
             _showVoiceOverlay = true;
             _isListening = status == 'listening' || status == 'processing';
             if (status == 'listening') {
-              _voiceHint = 'Ich höre zu... (z. B. „Milch und Brot“ oder „Termin morgen 17 Uhr Arzt“)';
+              _voiceHint = _aiEnabled && _geminiApiKey.isNotEmpty
+                  ? 'KI-Modus aktiv: Sprich frei (Termine & Einkäufe gemischt möglich)...'
+                  : 'Ich höre zu... (z. B. „Milch und Brot“ oder „Termin morgen 17 Uhr Arzt“)';
             } else if (status == 'processing') {
               _voiceHint = 'Verarbeite Sprache...';
             }
@@ -400,6 +489,132 @@ class _MainNavigationState extends State<MainNavigation> {
     });
   }
 
+  Future<void> _loadAiSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _aiEnabled = prefs.getBool('gemini_ai_enabled') ?? false;
+      _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
+    });
+  }
+
+  void _openSettingsDialog() {
+    final keyController = TextEditingController(text: _geminiApiKey);
+    bool tempEnabled = _aiEnabled;
+    bool obscureKey = true;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFFF6F4EE),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: const Row(
+            children: [
+              Icon(Icons.auto_awesome, color: Color(0xFFE56B55)),
+              SizedBox(width: 8),
+              Text('Einstellungen', style: TextStyle(fontWeight: FontWeight.w800)),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  activeColor: const Color(0xFFE56B55),
+                  title: const Text('KI-Spracherkennung (Gemini)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                  subtitle: const Text(
+                    'Erkennt komplexe Sätze, Mengen, Kategorien und gemischte Termine/Einkäufe.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  value: tempEnabled,
+                  onChanged: (val) => setDialogState(() => tempEnabled = val),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: keyController,
+                  obscureText: obscureKey,
+                  decoration: InputDecoration(
+                    labelText: 'Google AI Studio API-Key',
+                    hintText: 'AIzaSy...',
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    suffixIcon: IconButton(
+                      icon: Icon(obscureKey ? Icons.visibility_off : Icons.visibility, size: 20),
+                      onPressed: () => setDialogState(() => obscureKey = !obscureKey),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Der Key wird nur lokal auf diesem Gerät gespeichert.',
+                  style: TextStyle(fontSize: 11, color: Colors.black54),
+                ),
+                const Divider(height: 24),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.logout_rounded, size: 18, color: Color(0xFFE56B55)),
+                    label: const Text('Familien-Code / Name wechseln', style: TextStyle(color: Color(0xFFE56B55))),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      widget.onReset();
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Abbrechen', style: TextStyle(color: Colors.black54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFF3D078),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onPressed: () async {
+                final cleanKey = keyController.text.trim();
+                final finalEnabled = tempEnabled && cleanKey.isNotEmpty;
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString('gemini_api_key', cleanKey);
+                await prefs.setBool('gemini_ai_enabled', finalEnabled);
+
+                if (mounted) {
+                  setState(() {
+                    _geminiApiKey = cleanKey;
+                    _aiEnabled = finalEnabled;
+                  });
+                }
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: const Color(0xFF1E222B),
+                      content: Text(
+                        finalEnabled
+                            ? 'KI-Spracherkennung aktiviert!'
+                            : (tempEnabled && cleanKey.isEmpty
+                                ? 'Bitte zuerst einen API-Key eintragen (Offline-Modus aktiv).'
+                                : 'KI-Spracherkennung deaktiviert (Offline-Modus aktiv).'),
+                      ),
+                    ),
+                  );
+                }
+              },
+              child: const Text('Speichern', style: TextStyle(color: Colors.black87, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _toggleMicrophone() async {
     if (_isListening) {
       await _speechChannel.invokeMethod('stopListening');
@@ -432,6 +647,111 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
+    // 1. Wenn KI aktiviert & Key vorhanden -> Gemini nutzen
+    if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
+      setState(() {
+        _isAiProcessing = true;
+        _showVoiceOverlay = true;
+        _voiceHint = 'KI wertet „$spokenText“ aus...';
+      });
+
+      final aiResult = await VoiceCommandParser.parseWithGemini(
+        rawText: spokenText,
+        apiKey: _geminiApiKey,
+        activeTabIndex: _selectedIndex,
+      );
+
+      setState(() {
+        _isAiProcessing = false;
+        _showVoiceOverlay = false;
+      });
+
+      if (aiResult != null && !aiResult.containsKey('error')) {
+        final termine = (aiResult['termine'] as List<dynamic>?) ?? [];
+        final einkauefe = (aiResult['einkauefe'] as List<dynamic>?) ?? [];
+
+        if (termine.isNotEmpty || einkauefe.isNotEmpty) {
+          try {
+            final List<String> summaryParts = [];
+
+            for (final t in termine) {
+              final map = Map<String, dynamic>.from(t as Map);
+              final titel = (map['titel'] ?? 'Familientermin').toString();
+              final datum = (map['datum'] ?? '').toString();
+              final uhrzeit = (map['uhrzeit'] ?? 'Ganztägig').toString();
+              if (datum.isNotEmpty) {
+                await _supabase.from('familien_termine').insert({
+                  'familie_code': widget.familieCode,
+                  'titel': titel,
+                  'datum': datum,
+                  'uhrzeit': uhrzeit,
+                  'person': widget.meinName,
+                });
+                summaryParts.add('Termin: $titel ($uhrzeit)');
+              }
+            }
+
+            const validKats = {'Supermarkt', 'Drogerie', 'Bäcker'};
+            final List<String> itemNames = [];
+            for (final e in einkauefe) {
+              final map = Map<String, dynamic>.from(e as Map);
+              final name = (map['name'] ?? '').toString().trim();
+              final rawKat = (map['kategorie'] ?? 'Supermarkt').toString();
+              final kat = validKats.contains(rawKat) ? rawKat : 'Supermarkt';
+              if (name.isNotEmpty) {
+                await _supabase.from('einkaufsliste').insert({
+                  'familie_code': widget.familieCode,
+                  'name': name,
+                  'info': 'KI • ${widget.meinName}',
+                  'kategorie': kat,
+                  'erledigt': false,
+                });
+                itemNames.add(name);
+              }
+            }
+            if (itemNames.isNotEmpty) {
+              summaryParts.add('Einkauf: ${itemNames.join(', ')}');
+            }
+
+            setState(() {
+              if (termine.isNotEmpty && einkauefe.isEmpty) {
+                _selectedIndex = 0;
+              } else if (einkauefe.isNotEmpty && termine.isEmpty) {
+                _selectedIndex = 1;
+              }
+              _refreshTick++;
+              _liveTranscript = '';
+            });
+
+            if (mounted && summaryParts.isNotEmpty) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  backgroundColor: const Color(0xFF1E222B),
+                  content: Text('KI gespeichert: ${summaryParts.join(' | ')}'),
+                ),
+              );
+            }
+            return;
+          } catch (e) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(backgroundColor: const Color(0xFFE56B55), content: Text('Speicherfehler: $e')),
+              );
+            }
+            return;
+          }
+        }
+      } else if (aiResult != null && aiResult.containsKey('error') && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFF1E222B),
+            content: Text('KI-Hinweis (${aiResult['error']}) – nutze Offline-Erkennung.'),
+          ),
+        );
+      }
+    }
+
+    // 2. Fallback: Offline-Parser
     final isTermin = VoiceCommandParser.isTerminCommand(spokenText, _selectedIndex);
 
     try {
@@ -498,12 +818,15 @@ class _MainNavigationState extends State<MainNavigation> {
         key: ValueKey('kal_$_refreshTick'),
         familieCode: widget.familieCode,
         meinName: widget.meinName,
-        onReset: widget.onReset,
+        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
+        onOpenSettings: _openSettingsDialog,
       ),
       EinkaufScreen(
         key: ValueKey('ein_$_refreshTick'),
         familieCode: widget.familieCode,
         meinName: widget.meinName,
+        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
+        onOpenSettings: _openSettingsDialog,
       ),
     ];
 
@@ -527,15 +850,22 @@ class _MainNavigationState extends State<MainNavigation> {
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        _isListening ? Icons.graphic_eq_rounded : Icons.mic_off_rounded,
-                        color: const Color(0xFFE56B55),
-                        size: 24,
-                      ),
+                      if (_isAiProcessing)
+                        const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(strokeWidth: 2.5, color: Color(0xFFF3D078)),
+                        )
+                      else
+                        Icon(
+                          _isListening ? Icons.graphic_eq_rounded : Icons.mic_off_rounded,
+                          color: const Color(0xFFE56B55),
+                          size: 24,
+                        ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
-                          _liveTranscript.isNotEmpty ? _liveTranscript : _voiceHint,
+                          _liveTranscript.isNotEmpty && !_isAiProcessing ? _liveTranscript : _voiceHint,
                           style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -547,6 +877,7 @@ class _MainNavigationState extends State<MainNavigation> {
                           }
                           setState(() {
                             _isListening = false;
+                            _isAiProcessing = false;
                             _showVoiceOverlay = false;
                           });
                         },
@@ -634,9 +965,16 @@ class _MainNavigationState extends State<MainNavigation> {
 class KalenderScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
-  final VoidCallback onReset;
+  final bool aiActive;
+  final VoidCallback onOpenSettings;
 
-  const KalenderScreen({super.key, required this.familieCode, required this.meinName, required this.onReset});
+  const KalenderScreen({
+    super.key,
+    required this.familieCode,
+    required this.meinName,
+    required this.aiActive,
+    required this.onOpenSettings,
+  });
 
   @override
   State<KalenderScreen> createState() => _KalenderScreenState();
@@ -1278,17 +1616,32 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   const Text('Kalender.', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B))),
                   Row(
                     children: [
-                      GestureDetector(
-                        onTap: widget.onReset,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(12)),
-                          child: Text('Code: ${widget.familieCode}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                      if (widget.aiActive)
+                        Container(
+                          margin: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(color: const Color(0xFFF3D078), borderRadius: BorderRadius.circular(12)),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.auto_awesome, size: 12, color: Colors.black87),
+                              SizedBox(width: 3),
+                              Text('KI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            ],
+                          ),
                         ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(12)),
+                        child: Text(widget.familieCode, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                       ),
                       IconButton(
                         icon: const Icon(Icons.refresh_rounded, size: 22),
                         onPressed: _refreshAll,
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.settings_outlined, size: 22),
+                        onPressed: widget.onOpenSettings,
                       ),
                     ],
                   ),
@@ -1348,8 +1701,16 @@ class _KalenderScreenState extends State<KalenderScreen> {
 class EinkaufScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
+  final bool aiActive;
+  final VoidCallback onOpenSettings;
 
-  const EinkaufScreen({super.key, required this.familieCode, required this.meinName});
+  const EinkaufScreen({
+    super.key,
+    required this.familieCode,
+    required this.meinName,
+    required this.aiActive,
+    required this.onOpenSettings,
+  });
 
   @override
   State<EinkaufScreen> createState() => _EinkaufScreenState();
@@ -1469,9 +1830,31 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text('Einkauf.', style: TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B))),
-              IconButton(
-                icon: const Icon(Icons.refresh_rounded, size: 22),
-                onPressed: _fetchItems,
+              Row(
+                children: [
+                  if (widget.aiActive)
+                    Container(
+                      margin: const EdgeInsets.only(right: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(color: const Color(0xFFF3D078), borderRadius: BorderRadius.circular(12)),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.auto_awesome, size: 12, color: Colors.black87),
+                          SizedBox(width: 3),
+                          Text('KI', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh_rounded, size: 22),
+                    onPressed: _fetchItems,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.settings_outlined, size: 22),
+                    onPressed: widget.onOpenSettings,
+                  ),
+                ],
               ),
             ],
           ),
