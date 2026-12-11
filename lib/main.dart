@@ -270,6 +270,7 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 }
 
+// ==================== KALENDER SCREEN (MONAT, WOCHE & AGENDA) ====================
 class KalenderScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -289,8 +290,18 @@ class _KalenderScreenState extends State<KalenderScreen> {
   bool _isLoading = true;
   String _debugText = 'Lade...';
 
-  List<Map<String, dynamic>> _phoneTermine = [];
-  List<Map<String, dynamic>> _cloudTermine = [];
+  // Alle geladenen Roh-Events im aktuellen Zeitraum (-14 Tage bis +45 Tage)
+  List<Map<String, dynamic>> _rawPhoneEvents = [];
+  List<Map<String, dynamic>> _rawCloudRows = [];
+
+  static const List<String> _monate = [
+    'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+    'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'
+  ];
+  static const List<String> _wochentageKurz = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+  static const List<String> _wochentageLang = [
+    'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'
+  ];
 
   @override
   void initState() {
@@ -305,6 +316,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
     ]);
   }
 
+  DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
+
   bool _isSameDay(DateTime a, DateTime b) {
     return a.year == b.year && a.month == b.month && a.day == b.day;
   }
@@ -313,26 +326,26 @@ class _KalenderScreenState extends State<KalenderScreen> {
     return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
   }
 
+  DateTime _startOfWeek(DateTime d) {
+    final clean = _dateOnly(d);
+    return clean.subtract(Duration(days: clean.weekday - 1));
+  }
+
   Future<void> _loadCloudTermine() async {
     try {
-      final dateIso = _formatDateIso(_selectedDate);
+      final rangeStart = _dateOnly(_selectedDate).subtract(const Duration(days: 35));
+      final rangeEnd = _dateOnly(_selectedDate).add(const Duration(days: 65));
+
       final data = await _supabase
           .from('familien_termine')
           .select()
           .eq('familie_code', widget.familieCode)
-          .eq('datum', dateIso);
+          .gte('datum', _formatDateIso(rangeStart))
+          .lte('datum', _formatDateIso(rangeEnd));
 
-      final rows = List<Map<String, dynamic>>.from(data);
       if (mounted) {
         setState(() {
-          _cloudTermine = rows.map((row) => {
-            'id': row['id'],
-            'titel': row['titel'] ?? '',
-            'zeit': '${row['uhrzeit'] ?? ''} • ${row['person'] ?? 'Familie'} (Geteilt)',
-            'farbe': const Color(0xFFFAEDD0),
-            'punkt': const Color(0xFFE5A93C),
-            'isCloud': true,
-          }).toList();
+          _rawCloudRows = List<Map<String, dynamic>>.from(data);
         });
       }
     } catch (_) {}
@@ -345,8 +358,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
     });
 
     try {
-      final startRange = DateTime(_selectedDate.year, _selectedDate.month, 1).subtract(const Duration(days: 7));
-      final endRange = DateTime(_selectedDate.year, _selectedDate.month + 1, 1).add(const Duration(days: 7));
+      final startRange = _dateOnly(_selectedDate).subtract(const Duration(days: 35));
+      final endRange = _dateOnly(_selectedDate).add(const Duration(days: 65));
 
       final rawResult = await _nativeChannel.invokeMethod('getEvents', {
         'startMillis': startRange.millisecondsSinceEpoch,
@@ -365,52 +378,9 @@ class _KalenderScreenState extends State<KalenderScreen> {
       final int calCount = result['calendarsCount'] ?? 0;
       final List<dynamic> rawEvents = result['events'] ?? [];
 
-      List<Map<String, dynamic>> geladeneTermine = [];
-      final dayStart = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 0, 0);
-      final dayEnd = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
-
-      for (var item in rawEvents) {
-        final ev = Map<String, dynamic>.from(item as Map);
-        final int beginMs = ev['begin'] ?? 0;
-        final int endMs = ev['end'] ?? beginMs;
-        final bool isAllDay = ev['allDay'] == true;
-        final String title = ev['title'] ?? 'Ohne Titel';
-        final String calName = ev['calendarName'] ?? 'Kalender';
-
-        bool matchesDay;
-        String zeitText;
-
-        if (isAllDay) {
-          final utcStart = DateTime.fromMillisecondsSinceEpoch(beginMs, isUtc: true);
-          final utcEnd = DateTime.fromMillisecondsSinceEpoch(endMs, isUtc: true);
-          final evStartDate = DateTime(utcStart.year, utcStart.month, utcStart.day);
-          final evEndDate = DateTime(utcEnd.year, utcEnd.month, utcEnd.day);
-          matchesDay = _isSameDay(evStartDate, _selectedDate) ||
-              (!dayStart.isBefore(evStartDate) && dayStart.isBefore(evEndDate));
-          zeitText = 'Ganztägig • $calName';
-        } else {
-          final localStart = DateTime.fromMillisecondsSinceEpoch(beginMs).toLocal();
-          final localEnd = DateTime.fromMillisecondsSinceEpoch(endMs).toLocal();
-          matchesDay = _isSameDay(localStart, _selectedDate) ||
-              (localStart.isBefore(dayEnd) && localEnd.isAfter(dayStart));
-          zeitText = '${localStart.hour.toString().padLeft(2, '0')}:${localStart.minute.toString().padLeft(2, '0')} • $calName';
-        }
-
-        if (!matchesDay) continue;
-
-        geladeneTermine.add({
-          'id': null,
-          'titel': title,
-          'zeit': zeitText,
-          'farbe': const Color(0xFFD9EDE4),
-          'punkt': const Color(0xFF2E8B57),
-          'isCloud': false,
-        });
-      }
-
       setState(() {
-        _phoneTermine = geladeneTermine;
-        _debugText = '$calCount Kal. • ${rawEvents.length} Termine im Monat';
+        _rawPhoneEvents = rawEvents.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        _debugText = '$calCount Kal. • ${rawEvents.length} Termine';
         _isLoading = false;
       });
     } catch (e) {
@@ -421,6 +391,79 @@ class _KalenderScreenState extends State<KalenderScreen> {
     }
   }
 
+  // Liefert alle kombinierten Termine für einen bestimmten Kalendertag
+  List<Map<String, dynamic>> _eventsForDay(DateTime day) {
+    final target = _dateOnly(day);
+    final targetIso = _formatDateIso(target);
+    final dayStart = DateTime(target.year, target.month, target.day, 0, 0);
+    final dayEnd = DateTime(target.year, target.month, target.day, 23, 59, 59);
+
+    List<Map<String, dynamic>> result = [];
+
+    // 1. Geteilte Cloud-Termine (Supabase)
+    for (final row in _rawCloudRows) {
+      if ((row['datum'] ?? '').toString() == targetIso) {
+        result.add({
+          'id': row['id'],
+          'titel': row['titel'] ?? '',
+          'zeit': '${row['uhrzeit'] ?? ''} • ${row['person'] ?? 'Familie'} (Geteilt)',
+          'sortKey': row['uhrzeit'] ?? '00:00',
+          'farbe': const Color(0xFFFAEDD0),
+          'punkt': const Color(0xFFE5A93C),
+          'isCloud': true,
+        });
+      }
+    }
+
+    // 2. Lokale Smartphone-Kalendertermine
+    for (final ev in _rawPhoneEvents) {
+      final int beginMs = ev['begin'] ?? 0;
+      final int endMs = ev['end'] ?? beginMs;
+      final bool isAllDay = ev['allDay'] == true;
+      final String title = ev['title'] ?? 'Ohne Titel';
+      final String calName = ev['calendarName'] ?? 'Kalender';
+
+      bool matchesDay;
+      String zeitText;
+      String sortKey;
+
+      if (isAllDay) {
+        final utcStart = DateTime.fromMillisecondsSinceEpoch(beginMs, isUtc: true);
+        final utcEnd = DateTime.fromMillisecondsSinceEpoch(endMs, isUtc: true);
+        final evStartDate = DateTime(utcStart.year, utcStart.month, utcStart.day);
+        final evEndDate = DateTime(utcEnd.year, utcEnd.month, utcEnd.day);
+        matchesDay = _isSameDay(evStartDate, target) ||
+            (!dayStart.isBefore(evStartDate) && dayStart.isBefore(evEndDate));
+        zeitText = 'Ganztägig • $calName';
+        sortKey = '00:00';
+      } else {
+        final localStart = DateTime.fromMillisecondsSinceEpoch(beginMs).toLocal();
+        final localEnd = DateTime.fromMillisecondsSinceEpoch(endMs).toLocal();
+        matchesDay = _isSameDay(localStart, target) ||
+            (localStart.isBefore(dayEnd) && localEnd.isAfter(dayStart));
+        final hh = localStart.hour.toString().padLeft(2, '0');
+        final mm = localStart.minute.toString().padLeft(2, '0');
+        zeitText = '$hh:$mm • $calName';
+        sortKey = '$hh:$mm';
+      }
+
+      if (!matchesDay) continue;
+
+      result.add({
+        'id': null,
+        'titel': title,
+        'zeit': zeitText,
+        'sortKey': sortKey,
+        'farbe': const Color(0xFFD9EDE4),
+        'punkt': const Color(0xFF2E8B57),
+        'isCloud': false,
+      });
+    }
+
+    result.sort((a, b) => (a['sortKey'] as String).compareTo(b['sortKey'] as String));
+    return result;
+  }
+
   void _addTerminDialog() {
     final titelController = TextEditingController();
     final zeitController = TextEditingController(text: '17:00');
@@ -428,7 +471,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFFF6F4EE),
-        title: const Text('Gemeinsamer Familientermin'),
+        title: Text('Termin am ${_selectedDate.day}.${_selectedDate.month}.'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -460,12 +503,422 @@ class _KalenderScreenState extends State<KalenderScreen> {
     );
   }
 
+  Widget _buildEventCard(Map<String, dynamic> item) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
+      child: Row(
+        children: [
+          Container(width: 8, height: 8, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(item['titel'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
+              ],
+            ),
+          ),
+          if (item['isCloud'] == true)
+            IconButton(
+              icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
+              onPressed: () async {
+                await _supabase.from('familien_termine').delete().eq('id', item['id']);
+                await _loadCloudTermine();
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  // ==================== ANSICHT 1: MONAT ====================
+  Widget _buildMonatView() {
+    final daysInMonth = DateUtils.getDaysInMonth(_selectedDate.year, _selectedDate.month);
+    final firstWeekdayOffset = DateTime(_selectedDate.year, _selectedDate.month, 1).weekday - 1;
+    final totalCells = firstWeekdayOffset + daysInMonth;
+    final tagesTermine = _eventsForDay(_selectedDate);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.chevron_left_rounded, size: 24),
+                  onPressed: () {
+                    setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month - 1, 1));
+                    _refreshAll();
+                  },
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '${_monate[_selectedDate.month - 1]} ${_selectedDate.year}',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.chevron_right_rounded, size: 24),
+                  onPressed: () {
+                    setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + 1, 1));
+                    _refreshAll();
+                  },
+                ),
+              ],
+            ),
+            GestureDetector(
+              onTap: () {
+                setState(() => _selectedDate = DateTime.now());
+                _refreshAll();
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
+                child: const Text('Heute', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: _wochentageKurz.map((wt) => Expanded(
+            child: Center(
+              child: Text(wt, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black45)),
+            ),
+          )).toList(),
+        ),
+        const SizedBox(height: 4),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, childAspectRatio: 1.2),
+          itemCount: totalCells,
+          itemBuilder: (context, index) {
+            if (index < firstWeekdayOffset) return const SizedBox.shrink();
+            final day = index - firstWeekdayOffset + 1;
+            final cellDate = DateTime(_selectedDate.year, _selectedDate.month, day);
+            final isSelected = day == _selectedDate.day;
+            final isToday = _isSameDay(cellDate, DateTime.now());
+            final hasEvents = _eventsForDay(cellDate).isNotEmpty;
+
+            return GestureDetector(
+              onTap: () => setState(() => _selectedDate = cellDate),
+              child: Container(
+                margin: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? const Color(0xFFE56B55)
+                      : (isToday ? const Color(0xFFEBE8DF) : Colors.transparent),
+                  shape: BoxShape.circle,
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      '$day',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: isSelected ? Colors.white : Colors.black87,
+                        fontWeight: (isSelected || isToday) ? FontWeight.bold : FontWeight.normal,
+                      ),
+                    ),
+                    if (hasEvents)
+                      Container(
+                        margin: const EdgeInsets.only(top: 2),
+                        width: 4,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: isSelected ? Colors.white : const Color(0xFFE56B55),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 8),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'TERMINE AM ${_selectedDate.day}.${_selectedDate.month}.${_selectedDate.year}',
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
+            ),
+            Flexible(
+              child: Text(_debugText, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.black45)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: _isLoading && tagesTermine.isEmpty
+              ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+              : tagesTermine.isEmpty
+                  ? const Center(
+                      child: Text('Keine Termine an diesem Tag.', style: TextStyle(color: Colors.black45, fontSize: 13)),
+                    )
+                  : ListView.builder(
+                      itemCount: tagesTermine.length,
+                      itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
+                    ),
+        ),
+      ],
+    );
+  }
+
+  // ==================== ANSICHT 2: WOCHE ====================
+  Widget _buildWocheView() {
+    final weekStart = _startOfWeek(_selectedDate);
+    final weekEnd = weekStart.add(const Duration(days: 6));
+    final weekDays = List.generate(7, (i) => weekStart.add(Duration(days: i)));
+
+    // Alle Tage der Woche sammeln, die Termine haben
+    final daysWithEvents = weekDays.where((d) => _eventsForDay(d).isNotEmpty).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.chevron_left_rounded, size: 24),
+                  onPressed: () {
+                    setState(() => _selectedDate = _selectedDate.subtract(const Duration(days: 7)));
+                    _refreshAll();
+                  },
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '${weekStart.day}.${weekStart.month}. – ${weekEnd.day}.${weekEnd.month}.${weekEnd.year}',
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.chevron_right_rounded, size: 24),
+                  onPressed: () {
+                    setState(() => _selectedDate = _selectedDate.add(const Duration(days: 7)));
+                    _refreshAll();
+                  },
+                ),
+              ],
+            ),
+            GestureDetector(
+              onTap: () {
+                setState(() => _selectedDate = DateTime.now());
+                _refreshAll();
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
+                child: const Text('Diese Woche', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        // Kompakte 7-Tage-Wochenleiste (Tap wählt Tag fürs "+" Hinzufügen aus)
+        Row(
+          children: weekDays.map((day) {
+            final isSelected = _isSameDay(day, _selectedDate);
+            final isToday = _isSameDay(day, DateTime.now());
+            final count = _eventsForDay(day).length;
+            return Expanded(
+              child: GestureDetector(
+                onTap: () => setState(() => _selectedDate = day),
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  decoration: BoxDecoration(
+                    color: isSelected
+                        ? const Color(0xFFE56B55)
+                        : (isToday ? const Color(0xFFF3D078).withOpacity(0.45) : Colors.white),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Column(
+                    children: [
+                      Text(
+                        _wochentageKurz[day.weekday - 1],
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: isSelected ? Colors.white70 : Colors.black45,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${day.day}',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                          color: isSelected ? Colors.white : Colors.black87,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Container(
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: count > 0
+                              ? (isSelected ? Colors.white : const Color(0xFFE56B55))
+                              : Colors.transparent,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'ALLE TERMINE DIESER WOCHE',
+          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: daysWithEvents.isEmpty
+              ? const Center(
+                  child: Text('Keine Termine in dieser Woche.', style: TextStyle(color: Colors.black45, fontSize: 13)),
+                )
+              : ListView.builder(
+                  itemCount: daysWithEvents.length,
+                  itemBuilder: (context, idx) {
+                    final day = daysWithEvents[idx];
+                    final evs = _eventsForDay(day);
+                    final isToday = _isSameDay(day, DateTime.now());
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6, bottom: 6),
+                          child: Text(
+                            '${_wochentageLang[day.weekday - 1]}, ${day.day}.${day.month}.${isToday ? ' (Heute)' : ''}',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: isToday ? const Color(0xFFE56B55) : const Color(0xFF1E222B),
+                            ),
+                          ),
+                        ),
+                        ...evs.map(_buildEventCard),
+                      ],
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  // ==================== ANSICHT 3: AGENDA (NÄCHSTE 30 TAGE) ====================
+  Widget _buildAgendaView() {
+    final startDay = _dateOnly(_selectedDate);
+    final upcomingDays = List.generate(30, (i) => startDay.add(Duration(days: i)))
+        .where((d) => _eventsForDay(d).isNotEmpty)
+        .toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'Nächste 30 Tage ab ${startDay.day}.${startDay.month}.',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
+            GestureDetector(
+              onTap: () {
+                setState(() => _selectedDate = DateTime.now());
+                _refreshAll();
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
+                child: const Text('Ab Heute', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: upcomingDays.isEmpty
+              ? const Center(
+                  child: Text(
+                    'Keine anstehenden Termine in den nächsten 30 Tagen.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.black45, fontSize: 13),
+                  ),
+                )
+              : ListView.builder(
+                  itemCount: upcomingDays.length,
+                  itemBuilder: (context, idx) {
+                    final day = upcomingDays[idx];
+                    final evs = _eventsForDay(day);
+                    final isToday = _isSameDay(day, DateTime.now());
+                    final isTomorrow = _isSameDay(day, DateTime.now().add(const Duration(days: 1)));
+
+                    String label = '${_wochentageLang[day.weekday - 1]}, ${day.day}. ${_monate[day.month - 1]}';
+                    if (isToday) label = 'Heute • $label';
+                    if (isTomorrow) label = 'Morgen • $label';
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8, bottom: 6),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: isToday ? const Color(0xFFE56B55) : const Color(0xFFEBE8DF),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: isToday ? Colors.white : const Color(0xFF1E222B),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        ...evs.map(_buildEventCard),
+                      ],
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final daysInMonth = DateUtils.getDaysInMonth(_selectedDate.year, _selectedDate.month);
-    const monate = ['Januar', 'Februar', 'März', 'April', 'Mai', 'Juni', 'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'];
-    final alleTermine = [..._cloudTermine, ..._phoneTermine];
-
     return Stack(
       children: [
         Padding(
@@ -520,119 +973,12 @@ class _KalenderScreenState extends State<KalenderScreen> {
                 ),
               ),
               const SizedBox(height: 14),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text('${monate[_selectedDate.month - 1]} ${_selectedDate.year}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                  GestureDetector(
-                    onTap: () {
-                      setState(() => _selectedDate = DateTime.now());
-                      _refreshAll();
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                      decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
-                      child: const Text('Heute', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, childAspectRatio: 1.25),
-                itemCount: daysInMonth,
-                itemBuilder: (context, index) {
-                  final day = index + 1;
-                  final isSelected = day == _selectedDate.day;
-                  return GestureDetector(
-                    onTap: () {
-                      setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month, day));
-                      _refreshAll();
-                    },
-                    child: Container(
-                      margin: const EdgeInsets.all(2),
-                      decoration: BoxDecoration(
-                        color: isSelected ? const Color(0xFFE56B55) : Colors.transparent,
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        '$day',
-                        style: TextStyle(
-                          color: isSelected ? Colors.white : Colors.black87,
-                          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'TERMINE AM ${_selectedDate.day}.${_selectedDate.month}.${_selectedDate.year}',
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      _debugText,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 10, color: Colors.black45),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
               Expanded(
-                child: _isLoading && alleTermine.isEmpty
-                    ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
-                    : alleTermine.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'Keine Termine an diesem Tag.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: Colors.black45, fontSize: 13),
-                            ),
-                          )
-                        : ListView.builder(
-                            itemCount: alleTermine.length,
-                            itemBuilder: (context, idx) {
-                              final item = alleTermine[idx];
-                              return Container(
-                                margin: const EdgeInsets.only(bottom: 10),
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                                decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
-                                child: Row(
-                                  children: [
-                                    Container(width: 8, height: 8, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(item['titel'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                                          Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
-                                        ],
-                                      ),
-                                    ),
-                                    if (item['isCloud'] == true)
-                                      IconButton(
-                                        icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
-                                        onPressed: () async {
-                                          await _supabase.from('familien_termine').delete().eq('id', item['id']);
-                                          await _loadCloudTermine();
-                                        },
-                                      ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
+                child: _viewMode == 'Monat'
+                    ? _buildMonatView()
+                    : _viewMode == 'Woche'
+                        ? _buildWocheView()
+                        : _buildAgendaView(),
               ),
             ],
           ),
@@ -652,6 +998,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   }
 }
 
+// ==================== EINKAUF SCREEN ====================
 class EinkaufScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
