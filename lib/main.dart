@@ -194,6 +194,91 @@ class _SetupScreenState extends State<SetupScreen> {
   }
 }
 
+// ==================== SPRACH-PARSER FÜR EINKAUF & TERMINE ====================
+class VoiceCommandParser {
+  static bool isTerminCommand(String raw, int activeTabIndex) {
+    final lower = raw.toLowerCase();
+    if (lower.startsWith('termin') || lower.contains('kalender')) return true;
+    if (lower.startsWith('einkauf') || lower.contains('einkaufsliste') || lower.startsWith('kaufe ')) return false;
+    final hasTime = RegExp(r'\b\d{1,2}(:\d{2}|\s*uhr)\b').hasMatch(lower);
+    final hasDayWord = RegExp(r'\b(heute|morgen|übermorgen|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\b').hasMatch(lower);
+    if (hasTime || hasDayWord) return true;
+    return activeTabIndex == 0;
+  }
+
+  static List<String> parseEinkaufItems(String raw) {
+    String cleaned = raw.trim();
+    cleaned = cleaned.replaceFirst(
+      RegExp(r'^(bitte\s+)?(schreib|setz|füge|pack|tu)?\s*(auf\s+die\s+einkaufsliste|einkaufsliste|einkauf|kaufe)\s*:?\s*', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceFirst(RegExp(r'\s+(auf\s+die\s+einkaufsliste|hinzufügen|bitte)$', caseSensitive: false), '');
+    final parts = cleaned.split(RegExp(r'\s*,\s*|\s+und\s+', caseSensitive: false));
+    return parts
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .map((p) => p[0].toUpperCase() + p.substring(1))
+        .toList();
+  }
+
+  static Map<String, dynamic> parseTermin(String raw) {
+    String text = raw.trim();
+    final now = DateTime.now();
+    DateTime targetDate = DateTime(now.year, now.month, now.day);
+    String uhrzeit = 'Ganztägig';
+
+    final lower = text.toLowerCase();
+    if (lower.contains('übermorgen')) {
+      targetDate = targetDate.add(const Duration(days: 2));
+      text = text.replaceAll(RegExp(r'\bübermorgen\b', caseSensitive: false), '');
+    } else if (lower.contains('morgen')) {
+      targetDate = targetDate.add(const Duration(days: 1));
+      text = text.replaceAll(RegExp(r'\bmorgen\b', caseSensitive: false), '');
+    } else if (lower.contains('heute')) {
+      text = text.replaceAll(RegExp(r'\bheute\b', caseSensitive: false), '');
+    } else {
+      const weekdays = {
+        'montag': 1, 'dienstag': 2, 'mittwoch': 3, 'donnerstag': 4,
+        'freitag': 5, 'samstag': 6, 'sonntag': 7,
+      };
+      for (final entry in weekdays.entries) {
+        if (RegExp('\\b${entry.key}\\b', caseSensitive: false).hasMatch(text)) {
+          int diff = entry.value - targetDate.weekday;
+          if (diff <= 0) diff += 7;
+          targetDate = targetDate.add(Duration(days: diff));
+          text = text.replaceAll(RegExp('\\b(am\\s+)?${entry.key}\\b', caseSensitive: false), '');
+          break;
+        }
+      }
+    }
+
+    // Uhrzeit extrahieren (z. B. "16:30", "16 Uhr", "um 9 Uhr")
+    final timeMatch = RegExp(r'(?:um\s+)?(\d{1,2})(?::(\d{2}))?\s*uhr\b|\b(\d{1,2}):(\d{2})\b', caseSensitive: false).firstMatch(text);
+    if (timeMatch != null) {
+      final hStr = timeMatch.group(1) ?? timeMatch.group(3) ?? '12';
+      final mStr = timeMatch.group(2) ?? timeMatch.group(4) ?? '00';
+      final h = int.tryParse(hStr) ?? 12;
+      final m = int.tryParse(mStr) ?? 0;
+      uhrzeit = '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+      text = text.replaceFirst(timeMatch.group(0)!, '');
+    }
+
+    text = text.replaceFirst(RegExp(r'^(neuer\s+)?(familien)?termin\s*:?\s*', caseSensitive: false), '');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.isEmpty) text = 'Familientermin';
+    text = text[0].toUpperCase() + text.substring(1);
+
+    final datumIso = '${targetDate.year}-${targetDate.month.toString().padLeft(2, '0')}-${targetDate.day.toString().padLeft(2, '0')}';
+    return {
+      'titel': text,
+      'datum': datumIso,
+      'datumDisplay': '${targetDate.day}.${targetDate.month}.${targetDate.year}',
+      'uhrzeit': uhrzeit,
+    };
+  }
+}
+
+// ==================== HAUPTNAVIGATION MIT MIKROFON-OVERLAY ====================
 class MainNavigation extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -211,17 +296,189 @@ class MainNavigation extends StatefulWidget {
 }
 
 class _MainNavigationState extends State<MainNavigation> {
+  static const _speechChannel = MethodChannel('family_planner/native_speech');
+  final _supabase = Supabase.instance.client;
+
   int _selectedIndex = 0;
+  int _refreshTick = 0;
+
+  bool _isListening = false;
+  String _liveTranscript = '';
+  String _voiceHint = 'Tippe auf das Mikrofon und sprich...';
+
+  @override
+  void initState() {
+    super.initState();
+    _speechChannel.setMethodCallHandler((call) async {
+      if (!mounted) return;
+      switch (call.method) {
+        case 'onSpeechStatus':
+          final status = call.arguments?.toString() ?? '';
+          setState(() {
+            _isListening = status == 'listening' || status == 'processing';
+            if (status == 'listening') {
+              _voiceHint = 'Ich höre zu... (z. B. „Milch und Brot“ oder „Termin morgen 17 Uhr Arzt“)';
+            }
+          });
+          break;
+        case 'onSpeechPartial':
+          setState(() {
+            _liveTranscript = call.arguments?.toString() ?? '';
+          });
+          break;
+        case 'onSpeechResult':
+          final finalText = (call.arguments?.toString() ?? '').trim();
+          setState(() {
+            _isListening = false;
+            _liveTranscript = finalText;
+          });
+          if (finalText.isNotEmpty) {
+            await _handleVoiceText(finalText);
+          }
+          break;
+        case 'onSpeechError':
+          final err = call.arguments?.toString() ?? 'Unbekannter Fehler';
+          setState(() {
+            _isListening = false;
+            _voiceHint = err;
+          });
+          break;
+      }
+    });
+  }
+
+  Future<void> _toggleMicrophone() async {
+    if (_isListening) {
+      await _speechChannel.invokeMethod('stopListening');
+      setState(() => _isListening = false);
+      return;
+    }
+    setState(() {
+      _liveTranscript = '';
+      _voiceHint = 'Starte Mikrofon...';
+    });
+    await _speechChannel.invokeMethod('startListening');
+  }
+
+  Future<void> _handleVoiceText(String spokenText) async {
+    final isTermin = VoiceCommandParser.isTerminCommand(spokenText, _selectedIndex);
+
+    try {
+      if (isTermin) {
+        final parsed = VoiceCommandParser.parseTermin(spokenText);
+        await _supabase.from('familien_termine').insert({
+          'familie_code': widget.familieCode,
+          'titel': parsed['titel'],
+          'datum': parsed['datum'],
+          'uhrzeit': parsed['uhrzeit'],
+          'person': widget.meinName,
+        });
+        setState(() {
+          _selectedIndex = 0;
+          _refreshTick++;
+          _liveTranscript = '';
+        });
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: const Color(0xFF1E222B),
+              content: Text('Termin gespeichert: ${parsed['titel']} (${parsed['datumDisplay']}, ${parsed['uhrzeit']})'),
+            ),
+          );
+        }
+      } else {
+        final items = VoiceCommandParser.parseEinkaufItems(spokenText);
+        for (final item in items) {
+          await _supabase.from('einkaufsliste').insert({
+            'familie_code': widget.familieCode,
+            'name': item,
+            'info': 'per Sprache (${widget.meinName})',
+            'kategorie': 'Supermarkt',
+            'erledigt': false,
+          });
+        }
+        setState(() {
+          _selectedIndex = 1;
+          _refreshTick++;
+          _liveTranscript = '';
+        });
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: const Color(0xFF1E222B),
+              content: Text('Auf Einkaufsliste gesetzt: ${items.join(', ')}'),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(backgroundColor: const Color(0xFFE56B55), content: Text('Fehler beim Speichern: $e')),
+        );
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final List<Widget> screens = [
-      KalenderScreen(familieCode: widget.familieCode, meinName: widget.meinName, onReset: widget.onReset),
-      EinkaufScreen(familieCode: widget.familieCode, meinName: widget.meinName),
+      KalenderScreen(
+        key: ValueKey('kal_$_refreshTick'),
+        familieCode: widget.familieCode,
+        meinName: widget.meinName,
+        onReset: widget.onReset,
+      ),
+      EinkaufScreen(
+        key: ValueKey('ein_$_refreshTick'),
+        familieCode: widget.familieCode,
+        meinName: widget.meinName,
+      ),
     ];
 
     return Scaffold(
-      body: SafeArea(child: screens[_selectedIndex]),
+      body: SafeArea(
+        child: Stack(
+          children: [
+            screens[_selectedIndex],
+            if (_isListening)
+              Positioned(
+                left: 20,
+                right: 20,
+                bottom: 16,
+                child: Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1E222B),
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 16, offset: Offset(0, 6))],
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.graphic_eq_rounded, color: Color(0xFFE56B55), size: 24),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              _liveTranscript.isNotEmpty ? _liveTranscript : _voiceHint,
+                              style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.white54, size: 20),
+                            onPressed: _toggleMicrophone,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
       bottomNavigationBar: Container(
         padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
         decoration: const BoxDecoration(
@@ -232,13 +489,24 @@ class _MainNavigationState extends State<MainNavigation> {
           mainAxisAlignment: MainAxisAlignment.spaceAround,
           children: [
             _buildNavItem(Icons.calendar_today_rounded, 'Kalender', 0),
-            Container(
-              padding: const EdgeInsets.all(14),
-              decoration: const BoxDecoration(
-                color: Color(0xFFE56B55),
-                shape: BoxShape.circle,
+            GestureDetector(
+              onTap: _toggleMicrophone,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                padding: EdgeInsets.all(_isListening ? 18 : 14),
+                decoration: BoxDecoration(
+                  color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
+                  shape: BoxShape.circle,
+                  boxShadow: _isListening
+                      ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.5), blurRadius: 14, spreadRadius: 3)]
+                      : [],
+                ),
+                child: Icon(
+                  _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                  color: _isListening ? Colors.black87 : Colors.white,
+                  size: 26,
+                ),
               ),
-              child: const Icon(Icons.mic_none_rounded, color: Colors.white, size: 26),
             ),
             _buildNavItem(Icons.shopping_bag_outlined, 'Einkauf', 1),
           ],
@@ -290,7 +558,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
   bool _isLoading = true;
   String _debugText = 'Lade...';
 
-  // Alle geladenen Roh-Events im aktuellen Zeitraum (-14 Tage bis +45 Tage)
   List<Map<String, dynamic>> _rawPhoneEvents = [];
   List<Map<String, dynamic>> _rawCloudRows = [];
 
@@ -391,7 +658,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
     }
   }
 
-  // Liefert alle kombinierten Termine für einen bestimmten Kalendertag
   List<Map<String, dynamic>> _eventsForDay(DateTime day) {
     final target = _dateOnly(day);
     final targetIso = _formatDateIso(target);
@@ -400,7 +666,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
     List<Map<String, dynamic>> result = [];
 
-    // 1. Geteilte Cloud-Termine (Supabase)
     for (final row in _rawCloudRows) {
       if ((row['datum'] ?? '').toString() == targetIso) {
         result.add({
@@ -415,7 +680,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
       }
     }
 
-    // 2. Lokale Smartphone-Kalendertermine
     for (final ev in _rawPhoneEvents) {
       final int beginMs = ev['begin'] ?? 0;
       final int endMs = ev['end'] ?? beginMs;
@@ -534,7 +798,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
     );
   }
 
-  // ==================== ANSICHT 1: MONAT ====================
   Widget _buildMonatView() {
     final daysInMonth = DateUtils.getDaysInMonth(_selectedDate.year, _selectedDate.month);
     final firstWeekdayOffset = DateTime(_selectedDate.year, _selectedDate.month, 1).weekday - 1;
@@ -677,13 +940,10 @@ class _KalenderScreenState extends State<KalenderScreen> {
     );
   }
 
-  // ==================== ANSICHT 2: WOCHE ====================
   Widget _buildWocheView() {
     final weekStart = _startOfWeek(_selectedDate);
     final weekEnd = weekStart.add(const Duration(days: 6));
     final weekDays = List.generate(7, (i) => weekStart.add(Duration(days: i)));
-
-    // Alle Tage der Woche sammeln, die Termine haben
     final daysWithEvents = weekDays.where((d) => _eventsForDay(d).isNotEmpty).toList();
 
     return Column(
@@ -734,7 +994,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
           ],
         ),
         const SizedBox(height: 10),
-        // Kompakte 7-Tage-Wochenleiste (Tap wählt Tag fürs "+" Hinzufügen aus)
         Row(
           children: weekDays.map((day) {
             final isSelected = _isSameDay(day, _selectedDate);
@@ -830,7 +1089,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
     );
   }
 
-  // ==================== ANSICHT 3: AGENDA (NÄCHSTE 30 TAGE) ====================
   Widget _buildAgendaView() {
     final startDay = _dateOnly(_selectedDate);
     final upcomingDays = List.generate(30, (i) => startDay.add(Duration(days: i)))
@@ -887,24 +1145,20 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       children: [
                         Padding(
                           padding: const EdgeInsets.only(top: 8, bottom: 6),
-                          child: Row(
-                            children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                                decoration: BoxDecoration(
-                                  color: isToday ? const Color(0xFFE56B55) : const Color(0xFFEBE8DF),
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                    color: isToday ? Colors.white : const Color(0xFF1E222B),
-                                  ),
-                                ),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: isToday ? const Color(0xFFE56B55) : const Color(0xFFEBE8DF),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: isToday ? Colors.white : const Color(0xFF1E222B),
                               ),
-                            ],
+                            ),
                           ),
                         ),
                         ...evs.map(_buildEventCard),
