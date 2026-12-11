@@ -218,9 +218,9 @@ JSON-Format: {"termine":[{"titel":"","datum":"YYYY-MM-DD","uhrzeit":"HH:MM"}],"e
 ''';
 
     final endpoints = [
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
     ];
 
     String lastError = 'Unbekannter Fehler';
@@ -319,7 +319,11 @@ JSON-Format: {"termine":[{"titel":"","datum":"YYYY-MM-DD","uhrzeit":"HH:MM"}],"e
   static List<String> parseEinkaufItems(String raw) {
     String cleaned = raw.trim();
     cleaned = cleaned.replaceFirst(
-      RegExp(r'^(bitte\s+)?(schreib|setz|füge|pack|tu)?\s*(auf\s+die\s+einkaufsliste|einkaufsliste|einkauf|kaufe)\s*:?\s*', caseSensitive: false),
+      RegExp(r'^(bitte\s+)?(wir\s+brauchen\s+(noch|bitte)|ich\s+brauche\s+(noch)?|schreib|setz|füge|pack|tu)?\s*(auf\s+die\s+einkaufsliste|einkaufsliste|einkauf|kaufe)?\s*:?\s*', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'\b(vielleicht\s+auch(\s+noch)?|und\s+noch|außerdem(\s+noch)?|bitte)\b', caseSensitive: false),
       '',
     );
     cleaned = cleaned.replaceFirst(RegExp(r'\s+(auf\s+die\s+einkaufsliste|hinzufügen|bitte)$', caseSensitive: false), '');
