@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -9,6 +10,172 @@ const String supabaseUrl = 'https://eaqkxdkssjutwdjijget.supabase.co';
 const String supabasePublishableKey = 'sb_publishable_182FlPjBMpBtaQpb5T5rYA_jJKsqZd7';
 
 String? startupError;
+
+// ==================== FAMILIENMITGLIEDER & FARBEN ====================
+class FamilyMember {
+  final String name;
+  final int colorValue;
+
+  const FamilyMember({required this.name, required this.colorValue});
+
+  Color get color => Color(colorValue);
+
+  Map<String, dynamic> toJson() => {'name': name, 'colorValue': colorValue};
+
+  factory FamilyMember.fromJson(Map<String, dynamic> json) => FamilyMember(
+        name: (json['name'] ?? '').toString(),
+        colorValue: (json['colorValue'] as num?)?.toInt() ?? 0xFFE5A93C,
+      );
+}
+
+const List<int> familyColorPalette = [
+  0xFFE56B55, // Koralle
+  0xFF2E8B57, // Waldgrün
+  0xFF3B82F6, // Blau
+  0xFFE5A93C, // Senfgelb
+  0xFF8B5CF6, // Violett
+  0xFFEC4899, // Pink
+  0xFF0D9488, // Türkis
+  0xFFEA580C, // Orange
+];
+
+class FamilySettingsStore {
+  static const _membersKey = 'family_members_v1';
+  static const _syncGoogleCalKey = 'sync_google_calendar_enabled';
+
+  static Future<List<FamilyMember>> loadMembers(String fallbackCreator) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_membersKey);
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        final list = decoded
+            .map((e) => FamilyMember.fromJson(Map<String, dynamic>.from(e as Map)))
+            .where((m) => m.name.trim().isNotEmpty)
+            .toList();
+        if (list.isNotEmpty) return list;
+      } catch (_) {}
+    }
+    return [
+      FamilyMember(name: fallbackCreator, colorValue: familyColorPalette[0]),
+    ];
+  }
+
+  static Future<void> saveMembers(List<FamilyMember> members) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_membersKey, jsonEncode(members.map((m) => m.toJson()).toList()));
+  }
+
+  static Future<bool> loadGoogleCalSync() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_syncGoogleCalKey) ?? false;
+  }
+
+  static Future<void> saveGoogleCalSync(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_syncGoogleCalKey, enabled);
+  }
+}
+
+// ==================== SYSTEM-KALENDER HELFER ====================
+class SystemCalendarHelper {
+  static const _channel = MethodChannel('family_planner/native_calendar');
+  static const _exportedIdsPref = 'exported_google_event_ids_v1';
+  static const _syncTag = '[Familienplaner]';
+
+  static Future<Set<int>> loadExportedSystemIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = prefs.getStringList(_exportedIdsPref) ?? [];
+    return list.map((e) => int.tryParse(e)).whereType<int>().toSet();
+  }
+
+  static Future<void> _rememberExportedId(int eventId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = prefs.getStringList(_exportedIdsPref) ?? [];
+    if (!list.contains('$eventId')) {
+      list.add('$eventId');
+      await prefs.setStringList(_exportedIdsPref, list);
+    }
+  }
+
+  static Future<void> _forgetExportedId(int eventId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = prefs.getStringList(_exportedIdsPref) ?? [];
+    list.remove('$eventId');
+    await prefs.setStringList(_exportedIdsPref, list);
+  }
+
+  static Future<String?> exportTerminToGoogleCalendar({
+    required dynamic cloudId,
+    required String titel,
+    required String datumIso,
+    required String uhrzeit,
+    required String person,
+  }) async {
+    try {
+      final parts = datumIso.split('-');
+      if (parts.length != 3) return 'Ungültiges Datum';
+      final y = int.parse(parts[0]);
+      final m = int.parse(parts[1]);
+      final d = int.parse(parts[2]);
+
+      final bool isAllDay = uhrzeit.toLowerCase().contains('ganztägig') || !uhrzeit.contains(':');
+      int beginMillis;
+      int endMillis;
+
+      if (isAllDay) {
+        final utcStart = DateTime.utc(y, m, d, 0, 0);
+        beginMillis = utcStart.millisecondsSinceEpoch;
+        endMillis = utcStart.add(const Duration(days: 1)).millisecondsSinceEpoch;
+      } else {
+        final tParts = uhrzeit.split(':');
+        final hh = int.tryParse(tParts[0]) ?? 12;
+        final mm = int.tryParse(tParts[1]) ?? 0;
+        final localStart = DateTime(y, m, d, hh, mm);
+        beginMillis = localStart.millisecondsSinceEpoch;
+        endMillis = localStart.add(const Duration(hours: 1)).millisecondsSinceEpoch;
+      }
+
+      final rawRes = await _channel.invokeMethod('insertEvent', {
+        'title': '$titel ($person)',
+        'description': '$_syncTag Geteilter Familientermin für $person',
+        'beginMillis': beginMillis,
+        'endMillis': endMillis,
+        'allDay': isAllDay,
+      });
+
+      if (rawRes is Map) {
+        if (rawRes['error'] != null) {
+          return rawRes['error'].toString();
+        }
+        final eventId = (rawRes['eventId'] as num?)?.toInt();
+        if (eventId != null && eventId > 0) {
+          await _rememberExportedId(eventId);
+          if (cloudId != null) {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setInt('cloud_to_gcal_$cloudId', eventId);
+          }
+        }
+      }
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  static Future<void> deleteExportedTermin(dynamic cloudId) async {
+    if (cloudId == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final eventId = prefs.getInt('cloud_to_gcal_$cloudId');
+      if (eventId != null && eventId > 0) {
+        await _channel.invokeMethod('deleteEvent', {'eventId': eventId});
+        await _forgetExportedId(eventId);
+        await prefs.remove('cloud_to_gcal_$cloudId');
+      }
+    } catch (_) {}
+  }
+}
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -93,6 +260,13 @@ class _AppStartGateState extends State<AppStartGate> {
     final cleanName = name.trim();
     await prefs.setString('familie_code', cleanCode);
     await prefs.setString('mein_name', cleanName);
+
+    final existingMembers = await FamilySettingsStore.loadMembers(cleanName);
+    if (!existingMembers.any((m) => m.name.toLowerCase() == cleanName.toLowerCase())) {
+      existingMembers.insert(0, FamilyMember(name: cleanName, colorValue: familyColorPalette[0]));
+      await FamilySettingsStore.saveMembers(existingMembers);
+    }
+
     setState(() {
       _familieCode = cleanCode;
       _meinName = cleanName;
@@ -199,20 +373,102 @@ class _SetupScreenState extends State<SetupScreen> {
 
 // ==================== KI- & OFFLINE-PARSER FÜR SPRACHEINGABE ====================
 class VoiceCommandParser {
+  // Phonetische & Tippfehler-Korrektur für Familiennamen (z. B. "Hallo" -> "Hanno", "Elend" -> "Eleen")
+  static String normalizeFamilyNamesInText(String input, List<FamilyMember> members) {
+    if (members.isEmpty) return input;
+    final words = input.split(RegExp(r'(\s+|(?=[,.!?])|(?<=[,.!?]))'));
+    final buffer = StringBuffer();
+
+    for (final token in words) {
+      final clean = token.replaceAll(RegExp(r'[^a-zA-ZäöüÄÖÜß]'), '');
+      if (clean.length < 3) {
+        buffer.write(token);
+        continue;
+      }
+
+      String? bestName;
+      int bestDist = 99;
+      final cleanLower = clean.toLowerCase();
+
+      for (final m in members) {
+        final target = m.name.trim();
+        if (target.isEmpty) continue;
+        final targetLower = target.toLowerCase();
+
+        if (cleanLower == targetLower) {
+          bestName = target;
+          bestDist = 0;
+          break;
+        }
+
+        // Nur prüfen, wenn erster Buchstabe übereinstimmt oder klanglich nah ist
+        if (cleanLower[0] == targetLower[0] && (cleanLower.length - targetLower.length).abs() <= 2) {
+          final dist = _levenshtein(cleanLower, targetLower);
+          final maxAllowed = targetLower.length <= 5 ? 2 : 3;
+          if (dist <= maxAllowed && dist < bestDist) {
+            bestDist = dist;
+            bestName = target;
+          }
+        }
+      }
+
+      if (bestName != null && bestDist > 0) {
+        buffer.write(token.replaceFirst(clean, bestName));
+      } else {
+        buffer.write(token);
+      }
+    }
+    return buffer.toString();
+  }
+
+  static int _levenshtein(String a, String b) {
+    final dp = List.generate(a.length + 1, (_) => List<int>.filled(b.length + 1, 0));
+    for (int i = 0; i <= a.length; i++) dp[i][0] = i;
+    for (int j = 0; j <= b.length; j++) dp[0][j] = j;
+    for (int i = 1; i <= a.length; i++) {
+      for (int j = 1; j <= b.length; j++) {
+        final cost = a[i - 1] == b[j - 1] ? 0 : 1;
+        dp[i][j] = min(min(dp[i - 1][j] + 1, dp[i][j - 1] + 1), dp[i - 1][j - 1] + cost);
+      }
+    }
+    return dp[a.length][b.length];
+  }
+
+  static String detectPersonFromText(String text, List<FamilyMember> members, String defaultPerson) {
+    final lower = text.toLowerCase();
+    for (final m in members) {
+      if (RegExp('\\b${RegExp.escape(m.name.toLowerCase())}\\b').hasMatch(lower)) {
+        return m.name;
+      }
+    }
+    return defaultPerson;
+  }
+
   static Future<Map<String, dynamic>?> parseWithGemini({
     required String rawText,
     required String apiKey,
     required int activeTabIndex,
+    required List<FamilyMember> familyMembers,
+    required String defaultPerson,
   }) async {
     final now = DateTime.now();
     const weekdays = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
     final todayStr = '${weekdays[now.weekday - 1]}, ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     final tabHint = activeTabIndex == 0 ? 'Kalender' : 'Einkauf';
+    final memberNames = familyMembers.map((m) => m.name).join(', ');
 
     final prompt = '''
-Heute: $todayStr | Tab: $tabHint | Text: "$rawText"
+Heute: $todayStr | Tab: $tabHint | Sprecher: $defaultPerson
+Familienmitglieder: [$memberNames]
+Rohtext aus Spracherkennung: "$rawText"
+
+WICHTIG zur Namenskorrektur:
+Die Spracherkennung verhört sich oft bei den Familiennamen (z. B. "Hallo" statt "Hanno", "Elend" oder "Ellen" statt "Eleen").
+Korrigiere ähnlich klingende Wörter im Kontext von Terminen/Aufgaben immer auf den passenden Namen aus [$memberNames]!
+Ordne bei Terminen außerdem das Feld "person" dem betroffenen Familienmitglied zu (wenn niemand genannt wird, nutze "$defaultPerson").
+
 Extrahiere Termine und Einkäufe (ohne Füllwörter wie "wir brauchen noch", "vielleicht auch").
-Termine: datum als YYYY-MM-DD, uhrzeit als HH:MM oder "Ganztägig".
+Termine: datum als YYYY-MM-DD, uhrzeit als HH:MM oder "Ganztägig", person aus [$memberNames].
 Einkäufe: Produkte einzeln trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch", "Saure Sahne").
 ''';
 
@@ -233,8 +489,9 @@ Einkäufe: Produkte einzeln trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch
               'titel': {'type': 'STRING'},
               'datum': {'type': 'STRING'},
               'uhrzeit': {'type': 'STRING'},
+              'person': {'type': 'STRING'},
             },
-            'required': ['titel', 'datum', 'uhrzeit'],
+            'required': ['titel', 'datum', 'uhrzeit', 'person'],
           },
         },
         'einkauefe': {
@@ -413,8 +670,9 @@ Einkäufe: Produkte einzeln trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch
         .toList();
   }
 
-  static Map<String, dynamic> parseTermin(String raw) {
-    String text = raw.trim();
+  static Map<String, dynamic> parseTermin(String raw, List<FamilyMember> members, String defaultPerson) {
+    String text = normalizeFamilyNamesInText(raw.trim(), members);
+    final person = detectPersonFromText(text, members, defaultPerson);
     final now = DateTime.now();
     DateTime targetDate = DateTime(now.year, now.month, now.day);
     String uhrzeit = 'Ganztägig';
@@ -465,6 +723,7 @@ Einkäufe: Produkte einzeln trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch
       'datum': datumIso,
       'datumDisplay': '${targetDate.day}.${targetDate.month}.${targetDate.year}',
       'uhrzeit': uhrzeit,
+      'person': person,
     };
   }
 }
@@ -504,6 +763,8 @@ class _MainNavigationState extends State<MainNavigation> {
 
   bool _aiEnabled = false;
   String _geminiApiKey = '';
+  bool _syncGoogleCalendar = false;
+  List<FamilyMember> _familyMembers = [];
 
   String get _combinedTranscript {
     final parts = [..._accumulatedSegments];
@@ -516,7 +777,7 @@ class _MainNavigationState extends State<MainNavigation> {
   @override
   void initState() {
     super.initState();
-    _loadAiSettings();
+    _loadAllSettings();
     _speechChannel.setMethodCallHandler((call) async {
       if (!mounted) return;
       switch (call.method) {
@@ -600,19 +861,29 @@ class _MainNavigationState extends State<MainNavigation> {
     });
   }
 
-  Future<void> _loadAiSettings() async {
+  Future<void> _loadAllSettings() async {
     final prefs = await SharedPreferences.getInstance();
+    final members = await FamilySettingsStore.loadMembers(widget.meinName);
+    final syncGCal = await FamilySettingsStore.loadGoogleCalSync();
     if (!mounted) return;
     setState(() {
       _aiEnabled = prefs.getBool('gemini_ai_enabled') ?? false;
       _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
+      _familyMembers = members;
+      _syncGoogleCalendar = syncGCal;
+      _refreshTick++;
     });
   }
 
   void _openSettingsDialog() {
     final keyController = TextEditingController(text: _geminiApiKey);
-    bool tempEnabled = _aiEnabled;
+    final newMemberController = TextEditingController();
+    int selectedNewColor = familyColorPalette[_familyMembers.length % familyColorPalette.length];
+
+    bool tempAiEnabled = _aiEnabled;
+    bool tempSyncGCal = _syncGoogleCalendar;
     bool obscureKey = true;
+    final List<FamilyMember> tempMembers = List<FamilyMember>.from(_familyMembers);
 
     showDialog(
       context: context,
@@ -622,61 +893,189 @@ class _MainNavigationState extends State<MainNavigation> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
           title: const Row(
             children: [
-              Icon(Icons.auto_awesome, color: Color(0xFFE56B55)),
+              Icon(Icons.settings_rounded, color: Color(0xFFE56B55)),
               SizedBox(width: 8),
               Text('Einstellungen', style: TextStyle(fontWeight: FontWeight.w800)),
             ],
           ),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  activeColor: const Color(0xFFE56B55),
-                  title: const Text('KI-Spracherkennung (Gemini 3.5 Lite)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                  subtitle: const Text(
-                    'Erkennt komplexe Sätze, Mengen, Kategorien und gemischte Termine/Einkäufe.',
-                    style: TextStyle(fontSize: 12),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // 1. FAMILIENMITGLIEDER & FARBEN
+                  const Text(
+                    'FAMILIENMITGLIEDER & FARBEN',
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
                   ),
-                  value: tempEnabled,
-                  onChanged: (val) => setDialogState(() => tempEnabled = val),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: keyController,
-                  obscureText: obscureKey,
-                  decoration: InputDecoration(
-                    labelText: 'Google AI Studio API-Key',
-                    hintText: 'AIzaSy...',
-                    filled: true,
-                    fillColor: Colors.white,
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    suffixIcon: IconButton(
-                      icon: Icon(obscureKey ? Icons.visibility_off : Icons.visibility, size: 20),
-                      onPressed: () => setDialogState(() => obscureKey = !obscureKey),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Hilft der Spracherkennung bei Namen (z. B. Hanno, Eleen) und färbt Termine ein.',
+                    style: TextStyle(fontSize: 11, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 10),
+                  ...tempMembers.asMap().entries.map((entry) {
+                    final idx = entry.key;
+                    final member = entry.value;
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          GestureDetector(
+                            onTap: () {
+                              final nextIdx = (familyColorPalette.indexOf(member.colorValue) + 1) % familyColorPalette.length;
+                              setDialogState(() {
+                                tempMembers[idx] = FamilyMember(
+                                  name: member.name,
+                                  colorValue: familyColorPalette[nextIdx],
+                                );
+                              });
+                            },
+                            child: Container(
+                              width: 24,
+                              height: 24,
+                              decoration: BoxDecoration(
+                                color: member.color,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.black12, width: 1.5),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              member.name,
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                            ),
+                          ),
+                          const Text('Tippen = Farbe', style: TextStyle(fontSize: 10, color: Colors.black38)),
+                          if (tempMembers.length > 1)
+                            IconButton(
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(),
+                              icon: const Icon(Icons.close, size: 18, color: Colors.black45),
+                              onPressed: () {
+                                setDialogState(() => tempMembers.removeAt(idx));
+                              },
+                            ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: newMemberController,
+                          textCapitalization: TextCapitalization.words,
+                          decoration: InputDecoration(
+                            hintText: 'Name (z. B. Hanno)',
+                            isDense: true,
+                            filled: true,
+                            fillColor: Colors.white,
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        onTap: () {
+                          final nextIdx = (familyColorPalette.indexOf(selectedNewColor) + 1) % familyColorPalette.length;
+                          setDialogState(() => selectedNewColor = familyColorPalette[nextIdx]);
+                        },
+                        child: Container(
+                          width: 34,
+                          height: 34,
+                          decoration: BoxDecoration(
+                            color: Color(selectedNewColor),
+                            shape: BoxShape.circle,
+                            border: Border.all(color: Colors.black26),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      IconButton(
+                        style: IconButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
+                        icon: const Icon(Icons.add, color: Colors.black87, size: 20),
+                        onPressed: () {
+                          final newName = newMemberController.text.trim();
+                          if (newName.isNotEmpty) {
+                            setDialogState(() {
+                              tempMembers.add(FamilyMember(name: newName, colorValue: selectedNewColor));
+                              newMemberController.clear();
+                              selectedNewColor = familyColorPalette[tempMembers.length % familyColorPalette.length];
+                            });
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 24),
+
+                  // 2. GOOGLE KALENDER SYNC
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    activeColor: const Color(0xFFE56B55),
+                    title: const Text('In Google Kalender eintragen', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    subtitle: const Text(
+                      'Überträgt neu erstellte Familientermine automatisch auch in deine Google Kalender App.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    value: tempSyncGCal,
+                    onChanged: (val) => setDialogState(() => tempSyncGCal = val),
+                  ),
+                  const Divider(height: 20),
+
+                  // 3. KI-SPRACHERKENNUNG
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    activeColor: const Color(0xFFE56B55),
+                    title: const Text('KI-Spracherkennung (Gemini 3.5 Lite)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    subtitle: const Text(
+                      'Erkennt komplexe Sätze, Familiennamen, Mengen und Kategorien.',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    value: tempAiEnabled,
+                    onChanged: (val) => setDialogState(() => tempAiEnabled = val),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: keyController,
+                    obscureText: obscureKey,
+                    decoration: InputDecoration(
+                      labelText: 'Google AI Studio API-Key',
+                      hintText: 'AIzaSy...',
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                      suffixIcon: IconButton(
+                        icon: Icon(obscureKey ? Icons.visibility_off : Icons.visibility, size: 20),
+                        onPressed: () => setDialogState(() => obscureKey = !obscureKey),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  'Der Key wird nur lokal auf diesem Gerät gespeichert.',
-                  style: TextStyle(fontSize: 11, color: Colors.black54),
-                ),
-                const Divider(height: 24),
-                SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton.icon(
-                    icon: const Icon(Icons.logout_rounded, size: 18, color: Color(0xFFE56B55)),
-                    label: const Text('Familien-Code / Name wechseln', style: TextStyle(color: Color(0xFFE56B55))),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      widget.onReset();
-                    },
+                  const Divider(height: 24),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.logout_rounded, size: 18, color: Color(0xFFE56B55)),
+                      label: const Text('Familien-Code / Name wechseln', style: TextStyle(color: Color(0xFFE56B55))),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        widget.onReset();
+                      },
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
           actions: [
@@ -691,29 +1090,28 @@ class _MainNavigationState extends State<MainNavigation> {
               ),
               onPressed: () async {
                 final cleanKey = keyController.text.trim();
-                final finalEnabled = tempEnabled && cleanKey.isNotEmpty;
+                final finalAiEnabled = tempAiEnabled && cleanKey.isNotEmpty;
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('gemini_api_key', cleanKey);
-                await prefs.setBool('gemini_ai_enabled', finalEnabled);
+                await prefs.setBool('gemini_ai_enabled', finalAiEnabled);
+                await FamilySettingsStore.saveMembers(tempMembers);
+                await FamilySettingsStore.saveGoogleCalSync(tempSyncGCal);
 
                 if (mounted) {
                   setState(() {
                     _geminiApiKey = cleanKey;
-                    _aiEnabled = finalEnabled;
+                    _aiEnabled = finalAiEnabled;
+                    _familyMembers = tempMembers;
+                    _syncGoogleCalendar = tempSyncGCal;
+                    _refreshTick++;
                   });
                 }
                 if (ctx.mounted) Navigator.pop(ctx);
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      backgroundColor: const Color(0xFF1E222B),
-                      content: Text(
-                        finalEnabled
-                            ? 'KI-Spracherkennung aktiviert!'
-                            : (tempEnabled && cleanKey.isEmpty
-                                ? 'Bitte zuerst einen API-Key eintragen (Offline-Modus aktiv).'
-                                : 'KI-Spracherkennung deaktiviert (Offline-Modus aktiv).'),
-                      ),
+                    const SnackBar(
+                      backgroundColor: Color(0xFF1E222B),
+                      content: Text('Einstellungen gespeichert!'),
                     ),
                   );
                 }
@@ -827,17 +1225,22 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
+    // Vorab phonetische Namenskorrektur anwenden
+    final correctedText = VoiceCommandParser.normalizeFamilyNamesInText(spokenText, _familyMembers);
+
     if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
       setState(() {
         _isAiProcessing = true;
         _showVoiceOverlay = true;
-        _voiceHint = 'KI wertet „$spokenText“ aus...';
+        _voiceHint = 'KI wertet „$correctedText“ aus...';
       });
 
       final aiResult = await VoiceCommandParser.parseWithGemini(
         rawText: spokenText,
         apiKey: _geminiApiKey,
         activeTabIndex: _selectedIndex,
+        familyMembers: _familyMembers,
+        defaultPerson: widget.meinName,
       );
 
       setState(() {
@@ -852,21 +1255,44 @@ class _MainNavigationState extends State<MainNavigation> {
         if (termine.isNotEmpty || einkauefe.isNotEmpty) {
           try {
             final List<String> summaryParts = [];
+            String? gcalWarning;
 
             for (final t in termine) {
               final map = Map<String, dynamic>.from(t as Map);
-              final titel = (map['titel'] ?? 'Familientermin').toString();
+              final titel = VoiceCommandParser.normalizeFamilyNamesInText(
+                (map['titel'] ?? 'Familientermin').toString(),
+                _familyMembers,
+              );
               final datum = (map['datum'] ?? '').toString();
               final uhrzeit = (map['uhrzeit'] ?? 'Ganztägig').toString();
+              final person = (map['person'] ?? widget.meinName).toString().trim().isEmpty
+                  ? widget.meinName
+                  : map['person'].toString().trim();
+
               if (datum.isNotEmpty) {
-                await _supabase.from('familien_termine').insert({
-                  'familie_code': widget.familieCode,
-                  'titel': titel,
-                  'datum': datum,
-                  'uhrzeit': uhrzeit,
-                  'person': widget.meinName,
-                });
-                summaryParts.add('Termin: $titel ($uhrzeit)');
+                final inserted = await _supabase
+                    .from('familien_termine')
+                    .insert({
+                      'familie_code': widget.familieCode,
+                      'titel': titel,
+                      'datum': datum,
+                      'uhrzeit': uhrzeit,
+                      'person': person,
+                    })
+                    .select()
+                    .maybeSingle();
+
+                if (_syncGoogleCalendar) {
+                  gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                    cloudId: inserted?['id'],
+                    titel: titel,
+                    datumIso: datum,
+                    uhrzeit: uhrzeit,
+                    person: person,
+                  );
+                }
+
+                summaryParts.add('Termin: $titel ($person, $uhrzeit)');
               }
             }
 
@@ -902,10 +1328,13 @@ class _MainNavigationState extends State<MainNavigation> {
             });
 
             if (mounted && summaryParts.isNotEmpty) {
+              final suffix = (_syncGoogleCalendar && gcalWarning == null && termine.isNotEmpty)
+                  ? ' (+ Google Kalender)'
+                  : (gcalWarning != null ? ' [Google Kal.: $gcalWarning]' : '');
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   backgroundColor: const Color(0xFF1E222B),
-                  content: Text('KI gespeichert: ${summaryParts.join(' | ')}'),
+                  content: Text('KI gespeichert: ${summaryParts.join(' | ')}$suffix'),
                 ),
               );
             }
@@ -930,32 +1359,50 @@ class _MainNavigationState extends State<MainNavigation> {
       }
     }
 
-    final isTermin = VoiceCommandParser.isTerminCommand(spokenText, _selectedIndex);
+    // Offline-Fallback (bereits mit phonetisch korrigierten Namen)
+    final isTermin = VoiceCommandParser.isTerminCommand(correctedText, _selectedIndex);
 
     try {
       if (isTermin) {
-        final parsed = VoiceCommandParser.parseTermin(spokenText);
-        await _supabase.from('familien_termine').insert({
-          'familie_code': widget.familieCode,
-          'titel': parsed['titel'],
-          'datum': parsed['datum'],
-          'uhrzeit': parsed['uhrzeit'],
-          'person': widget.meinName,
-        });
+        final parsed = VoiceCommandParser.parseTermin(correctedText, _familyMembers, widget.meinName);
+        final inserted = await _supabase
+            .from('familien_termine')
+            .insert({
+              'familie_code': widget.familieCode,
+              'titel': parsed['titel'],
+              'datum': parsed['datum'],
+              'uhrzeit': parsed['uhrzeit'],
+              'person': parsed['person'],
+            })
+            .select()
+            .maybeSingle();
+
+        String? gcalWarning;
+        if (_syncGoogleCalendar) {
+          gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+            cloudId: inserted?['id'],
+            titel: parsed['titel'],
+            datumIso: parsed['datum'],
+            uhrzeit: parsed['uhrzeit'],
+            person: parsed['person'],
+          );
+        }
+
         setState(() {
           _selectedIndex = 0;
           _refreshTick++;
         });
         if (mounted) {
+          final suffix = (_syncGoogleCalendar && gcalWarning == null) ? ' (+ Google Kalender)' : '';
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               backgroundColor: const Color(0xFF1E222B),
-              content: Text('Termin gespeichert: ${parsed['titel']} (${parsed['datumDisplay']}, ${parsed['uhrzeit']})'),
+              content: Text('Termin gespeichert: ${parsed['titel']} (${parsed['person']}, ${parsed['uhrzeit']})$suffix'),
             ),
           );
         }
       } else {
-        final items = VoiceCommandParser.parseEinkaufItems(spokenText);
+        final items = VoiceCommandParser.parseEinkaufItems(correctedText);
         for (final item in items) {
           await _supabase.from('einkaufsliste').insert({
             'familie_code': widget.familieCode,
@@ -995,6 +1442,8 @@ class _MainNavigationState extends State<MainNavigation> {
         familieCode: widget.familieCode,
         meinName: widget.meinName,
         aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
+        syncGoogleCalendar: _syncGoogleCalendar,
+        familyMembers: _familyMembers,
         onOpenSettings: _openSettingsDialog,
       ),
       EinkaufScreen(
@@ -1148,6 +1597,8 @@ class KalenderScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
   final bool aiActive;
+  final bool syncGoogleCalendar;
+  final List<FamilyMember> familyMembers;
   final VoidCallback onOpenSettings;
 
   const KalenderScreen({
@@ -1155,6 +1606,8 @@ class KalenderScreen extends StatefulWidget {
     required this.familieCode,
     required this.meinName,
     required this.aiActive,
+    required this.syncGoogleCalendar,
+    required this.familyMembers,
     required this.onOpenSettings,
   });
 
@@ -1172,6 +1625,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
   List<Map<String, dynamic>> _rawPhoneEvents = [];
   List<Map<String, dynamic>> _rawCloudRows = [];
+  Set<int> _exportedSystemIds = {};
 
   static const List<String> _monate = [
     'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
@@ -1189,10 +1643,21 @@ class _KalenderScreenState extends State<KalenderScreen> {
   }
 
   Future<void> _refreshAll() async {
+    _exportedSystemIds = await SystemCalendarHelper.loadExportedSystemIds();
     await Future.wait([
       _loadPhoneCalendars(),
       _loadCloudTermine(),
     ]);
+  }
+
+  Color _colorForPerson(String personName) {
+    final lower = personName.trim().toLowerCase();
+    for (final m in widget.familyMembers) {
+      if (m.name.trim().toLowerCase() == lower) {
+        return m.color;
+      }
+    }
+    return const Color(0xFFE5A93C);
   }
 
   DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
@@ -1280,19 +1745,28 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
     for (final row in _rawCloudRows) {
       if ((row['datum'] ?? '').toString() == targetIso) {
+        final person = (row['person'] ?? 'Familie').toString();
+        final baseColor = _colorForPerson(person);
         result.add({
           'id': row['id'],
           'titel': row['titel'] ?? '',
-          'zeit': '${row['uhrzeit'] ?? ''} • ${row['person'] ?? 'Familie'} (Geteilt)',
+          'zeit': '${row['uhrzeit'] ?? ''} • $person (Geteilt)',
           'sortKey': row['uhrzeit'] ?? '00:00',
-          'farbe': const Color(0xFFFAEDD0),
-          'punkt': const Color(0xFFE5A93C),
+          'farbe': baseColor.withOpacity(0.18),
+          'punkt': baseColor,
           'isCloud': true,
         });
       }
     }
 
     for (final ev in _rawPhoneEvents) {
+      // Selbst exportierte Cloud-Termine nicht doppelt in dieser App anzeigen
+      final int? evId = (ev['eventId'] as num?)?.toInt() ?? (ev['id'] as num?)?.toInt();
+      final String desc = (ev['description'] ?? '').toString();
+      if ((evId != null && _exportedSystemIds.contains(evId)) || desc.contains('[Familienplaner]')) {
+        continue;
+      }
+
       final int beginMs = ev['begin'] ?? 0;
       final int endMs = ev['end'] ?? beginMs;
       final bool isAllDay = ev['allDay'] == true;
@@ -1343,38 +1817,83 @@ class _KalenderScreenState extends State<KalenderScreen> {
   void _addTerminDialog() {
     final titelController = TextEditingController();
     final zeitController = TextEditingController(text: '17:00');
+    String selectedPerson = widget.meinName;
+    if (!widget.familyMembers.any((m) => m.name == selectedPerson) && widget.familyMembers.isNotEmpty) {
+      selectedPerson = widget.familyMembers.first.name;
+    }
+
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFFF6F4EE),
-        title: Text('Termin am ${_selectedDate.day}.${_selectedDate.month}.'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(controller: titelController, decoration: const InputDecoration(hintText: 'Titel (z. B. Kinderarzt)')),
-            TextField(controller: zeitController, decoration: const InputDecoration(hintText: 'Uhrzeit (z. B. 17:00)')),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFFF6F4EE),
+          title: Text('Termin am ${_selectedDate.day}.${_selectedDate.month}.'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(controller: titelController, decoration: const InputDecoration(hintText: 'Titel (z. B. Kinderarzt)')),
+              TextField(controller: zeitController, decoration: const InputDecoration(hintText: 'Uhrzeit (z. B. 17:00)')),
+              if (widget.familyMembers.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                const Text('Für wen?', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: widget.familyMembers.map((m) {
+                    final active = selectedPerson == m.name;
+                    return ChoiceChip(
+                      avatar: CircleAvatar(backgroundColor: m.color, radius: 6),
+                      label: Text(m.name),
+                      selected: active,
+                      selectedColor: m.color.withOpacity(0.25),
+                      onSelected: (_) => setDialogState(() => selectedPerson = m.name),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Abbrechen')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
+              onPressed: () async {
+                if (titelController.text.trim().isNotEmpty) {
+                  Navigator.pop(ctx);
+                  final titel = titelController.text.trim();
+                  final datumIso = _formatDateIso(_selectedDate);
+                  final uhrzeit = zeitController.text.trim().isEmpty ? 'Ganztägig' : zeitController.text.trim();
+
+                  final inserted = await _supabase
+                      .from('familien_termine')
+                      .insert({
+                        'familie_code': widget.familieCode,
+                        'titel': titel,
+                        'datum': datumIso,
+                        'uhrzeit': uhrzeit,
+                        'person': selectedPerson,
+                      })
+                      .select()
+                      .maybeSingle();
+
+                  if (widget.syncGoogleCalendar) {
+                    await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                      cloudId: inserted?['id'],
+                      titel: titel,
+                      datumIso: datumIso,
+                      uhrzeit: uhrzeit,
+                      person: selectedPerson,
+                    );
+                  }
+                  await _refreshAll();
+                }
+              },
+              child: const Text('Für alle speichern', style: TextStyle(color: Colors.black87)),
+            ),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Abbrechen')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
-            onPressed: () async {
-              if (titelController.text.trim().isNotEmpty) {
-                Navigator.pop(ctx);
-                await _supabase.from('familien_termine').insert({
-                  'familie_code': widget.familieCode,
-                  'titel': titelController.text.trim(),
-                  'datum': _formatDateIso(_selectedDate),
-                  'uhrzeit': zeitController.text.trim().isEmpty ? 'Ganztägig' : zeitController.text.trim(),
-                  'person': widget.meinName,
-                });
-                await _loadCloudTermine();
-              }
-            },
-            child: const Text('Für alle speichern', style: TextStyle(color: Colors.black87)),
-          ),
-        ],
       ),
     );
   }
@@ -1386,7 +1905,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
       decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
       child: Row(
         children: [
-          Container(width: 8, height: 8, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
+          Container(width: 9, height: 9, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -1401,8 +1920,10 @@ class _KalenderScreenState extends State<KalenderScreen> {
             IconButton(
               icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
               onPressed: () async {
-                await _supabase.from('familien_termine').delete().eq('id', item['id']);
-                await _loadCloudTermine();
+                final id = item['id'];
+                await _supabase.from('familien_termine').delete().eq('id', id);
+                await SystemCalendarHelper.deleteExportedTermin(id);
+                await _refreshAll();
               },
             ),
         ],
@@ -1483,7 +2004,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
             final cellDate = DateTime(_selectedDate.year, _selectedDate.month, day);
             final isSelected = day == _selectedDate.day;
             final isToday = _isSameDay(cellDate, DateTime.now());
-            final hasEvents = _eventsForDay(cellDate).isNotEmpty;
+            final dayEvents = _eventsForDay(cellDate);
 
             return GestureDetector(
               onTap: () => setState(() => _selectedDate = cellDate),
@@ -1506,15 +2027,18 @@ class _KalenderScreenState extends State<KalenderScreen> {
                         fontWeight: (isSelected || isToday) ? FontWeight.bold : FontWeight.normal,
                       ),
                     ),
-                    if (hasEvents)
-                      Container(
-                        margin: const EdgeInsets.only(top: 2),
-                        width: 4,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: isSelected ? Colors.white : const Color(0xFFE56B55),
-                          shape: BoxShape.circle,
-                        ),
+                    if (dayEvents.isNotEmpty)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: dayEvents.take(3).map((ev) => Container(
+                          margin: const EdgeInsets.only(top: 2, left: 1, right: 1),
+                          width: 4,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: isSelected ? Colors.white : (ev['punkt'] as Color),
+                            shape: BoxShape.circle,
+                          ),
+                        )).toList(),
                       ),
                   ],
                 ),
