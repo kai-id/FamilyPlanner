@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:device_calendar/device_calendar.dart';
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -261,7 +261,7 @@ class KalenderScreen extends StatefulWidget {
 }
 
 class _KalenderScreenState extends State<KalenderScreen> {
-  final DeviceCalendarPlugin _calendarPlugin = DeviceCalendarPlugin();
+  static const _nativeChannel = MethodChannel('family_planner/native_calendar');
   final _supabase = Supabase.instance.client;
   DateTime _selectedDate = DateTime.now();
   String _viewMode = 'Monat';
@@ -287,101 +287,82 @@ class _KalenderScreenState extends State<KalenderScreen> {
   Future<void> _loadPhoneCalendars() async {
     setState(() {
       _isLoading = true;
-      _debugText = 'Prüfe Handy-Kalender...';
+      _debugText = 'Lese Systemkalender...';
     });
 
     try {
-      var permissionsGranted = await _calendarPlugin.hasPermissions();
-      if (permissionsGranted.isSuccess && !(permissionsGranted.data ?? false)) {
-        permissionsGranted = await _calendarPlugin.requestPermissions();
-      }
+      final startRange = DateTime(_selectedDate.year, _selectedDate.month, 1).subtract(const Duration(days: 7));
+      final endRange = DateTime(_selectedDate.year, _selectedDate.month + 1, 1).add(const Duration(days: 7));
 
-      if (!(permissionsGranted.data ?? false)) {
+      final rawResult = await _nativeChannel.invokeMethod('getEvents', {
+        'startMillis': startRange.millisecondsSinceEpoch,
+        'endMillis': endRange.millisecondsSinceEpoch,
+      });
+
+      final result = Map<String, dynamic>.from(rawResult as Map);
+      if (result.containsKey('error')) {
         setState(() {
-          _phoneTermine = [];
-          _debugText = 'Keine Berechtigung erteilt.';
+          _debugText = 'Hinweis: ${result['error']}';
           _isLoading = false;
         });
         return;
       }
 
-      final calendarsResult = await _calendarPlugin.retrieveCalendars();
-      final calendars = calendarsResult.data ?? [];
-
-      // Wichtig für device_calendar auf Android: TZDateTime statt normalem DateTime verwenden
-      final queryStart = TZDateTime.from(
-        DateTime(_selectedDate.year, _selectedDate.month, 1).subtract(const Duration(days: 7)),
-        local,
-      );
-      final queryEnd = TZDateTime.from(
-        DateTime(_selectedDate.year, _selectedDate.month + 1, 1).add(const Duration(days: 7)),
-        local,
-      );
+      final int calCount = result['calendarsCount'] ?? 0;
+      final List<dynamic> rawEvents = result['events'] ?? [];
 
       List<Map<String, dynamic>> geladeneTermine = [];
-      int totalFoundInMonth = 0;
-      List<String> calNames = [];
+      final dayStart = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 0, 0);
+      final dayEnd = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
 
-      for (var cal in calendars) {
-        if (cal.id == null) continue;
-        calNames.add('${cal.name ?? "?"}(${cal.accountName ?? ""})');
+      for (var item in rawEvents) {
+        final ev = Map<String, dynamic>.from(item as Map);
+        final int beginMs = ev['begin'] ?? 0;
+        final int endMs = ev['end'] ?? beginMs;
+        final bool isAllDay = ev['allDay'] == true;
+        final String title = ev['title'] ?? 'Ohne Titel';
+        final String calName = ev['calendarName'] ?? 'Kalender';
 
-        final eventsResult = await _calendarPlugin.retrieveEvents(
-          cal.id!,
-          RetrieveEventsParams(startDate: queryStart, endDate: queryEnd),
-        );
+        bool matchesDay;
+        String zeitText;
 
-        final events = eventsResult.data ?? [];
-        totalFoundInMonth += events.length;
-
-        for (var event in events) {
-          final start = event.start;
-          if (start == null) continue;
-
-          final isAllDay = event.allDay ?? false;
-          final localStart = start.toLocal();
-
-          // Prüfen, ob das ausgewählte Datum innerhalb von Start..Ende liegt (wichtig für mehrtägige & ganztägige Termine)
-          final end = event.end ?? start;
-          final dayStart = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 0, 0);
-          final dayEnd = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
-
-          bool matchesDay;
-          if (isAllDay) {
-            final evStartDate = DateTime(start.year, start.month, start.day);
-            final evEndDate = DateTime(end.year, end.month, end.day);
-            matchesDay = _isSameDay(evStartDate, _selectedDate) ||
-                (!dayStart.isBefore(evStartDate) && dayStart.isBefore(evEndDate));
-          } else {
-            matchesDay = _isSameDay(localStart, _selectedDate) ||
-                (localStart.isBefore(dayEnd) && end.toLocal().isAfter(dayStart));
-          }
-
-          if (!matchesDay) continue;
-
-          final zeitText = isAllDay
-              ? 'Ganztägig • ${cal.name ?? "Kalender"}'
-              : '${localStart.hour.toString().padLeft(2, '0')}:${localStart.minute.toString().padLeft(2, '0')} • ${cal.name ?? "Kalender"}';
-
-          geladeneTermine.add({
-            'id': null,
-            'titel': event.title ?? 'Ohne Titel',
-            'zeit': zeitText,
-            'farbe': const Color(0xFFD9EDE4),
-            'punkt': const Color(0xFF2E8B57),
-            'isCloud': false,
-          });
+        if (isAllDay) {
+          // Ganztägige Termine speichert Android in UTC-Mitternacht
+          final utcStart = DateTime.fromMillisecondsSinceEpoch(beginMs, isUtc: true);
+          final utcEnd = DateTime.fromMillisecondsSinceEpoch(endMs, isUtc: true);
+          final evStartDate = DateTime(utcStart.year, utcStart.month, utcStart.day);
+          final evEndDate = DateTime(utcEnd.year, utcEnd.month, utcEnd.day);
+          matchesDay = _isSameDay(evStartDate, _selectedDate) ||
+              (!dayStart.isBefore(evStartDate) && dayStart.isBefore(evEndDate));
+          zeitText = 'Ganztägig • $calName';
+        } else {
+          final localStart = DateTime.fromMillisecondsSinceEpoch(beginMs).toLocal();
+          final localEnd = DateTime.fromMillisecondsSinceEpoch(endMs).toLocal();
+          matchesDay = _isSameDay(localStart, _selectedDate) ||
+              (localStart.isBefore(dayEnd) && localEnd.isAfter(dayStart));
+          zeitText = '${localStart.hour.toString().padLeft(2, '0')}:${localStart.minute.toString().padLeft(2, '0')} • $calName';
         }
+
+        if (!matchesDay) continue;
+
+        geladeneTermine.add({
+          'id': null,
+          'titel': title,
+          'zeit': zeitText,
+          'farbe': const Color(0xFFD9EDE4),
+          'punkt': const Color(0xFF2E8B57),
+          'isCloud': false,
+        });
       }
 
       setState(() {
         _phoneTermine = geladeneTermine;
-        _debugText = '${calendars.length} Kal. • $totalFoundInMonth im Monat (${calNames.take(2).join(", ")})';
+        _debugText = '$calCount Kal. • ${rawEvents.length} Termine im Monat';
         _isLoading = false;
       });
     } catch (e) {
       setState(() {
-        _debugText = 'Fehler: $e';
+        _debugText = 'Systemfehler: $e';
         _isLoading = false;
       });
     }
