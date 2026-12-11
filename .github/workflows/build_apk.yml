@@ -13,13 +13,13 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - name: Projekt-Struktur erstellen & Plugin hinzufügen
+      - name: Projekt-Struktur erstellen & Plugins hinzufügen
         run: |
           flutter create . --platforms=android --project-name family_planner
-          flutter pub add device_calendar
-      - name: Kalender-Berechtigung in Android eintragen
+          flutter pub add device_calendar supabase_flutter shared_preferences
+      - name: Berechtigungen in Android eintragen
         run: |
-          sed -i 's/<application/<uses-permission android:name="android.permission.READ_CALENDAR" \/>\n    <uses-permission android:name="android.permission.WRITE_CALENDAR" \/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.READ_CALENDAR" \/>\n    <uses-permission android:name="android.permission.WRITE_CALENDAR" \/>\n    <application/' android/app/src/main/AndroidManifest.xml
       - name: APK bauen
         run: |
           flutter pub get
