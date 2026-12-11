@@ -252,7 +252,6 @@ class VoiceCommandParser {
       }
     }
 
-    // Uhrzeit extrahieren (z. B. "16:30", "16 Uhr", "um 9 Uhr")
     final timeMatch = RegExp(r'(?:um\s+)?(\d{1,2})(?::(\d{2}))?\s*uhr\b|\b(\d{1,2}):(\d{2})\b', caseSensitive: false).firstMatch(text);
     if (timeMatch != null) {
       final hStr = timeMatch.group(1) ?? timeMatch.group(3) ?? '12';
@@ -303,6 +302,7 @@ class _MainNavigationState extends State<MainNavigation> {
   int _refreshTick = 0;
 
   bool _isListening = false;
+  bool _showVoiceOverlay = false;
   String _liveTranscript = '';
   String _voiceHint = 'Tippe auf das Mikrofon und sprich...';
 
@@ -315,14 +315,18 @@ class _MainNavigationState extends State<MainNavigation> {
         case 'onSpeechStatus':
           final status = call.arguments?.toString() ?? '';
           setState(() {
+            _showVoiceOverlay = true;
             _isListening = status == 'listening' || status == 'processing';
             if (status == 'listening') {
               _voiceHint = 'Ich höre zu... (z. B. „Milch und Brot“ oder „Termin morgen 17 Uhr Arzt“)';
+            } else if (status == 'processing') {
+              _voiceHint = 'Verarbeite Sprache...';
             }
           });
           break;
         case 'onSpeechPartial':
           setState(() {
+            _showVoiceOverlay = true;
             _liveTranscript = call.arguments?.toString() ?? '';
           });
           break;
@@ -330,6 +334,7 @@ class _MainNavigationState extends State<MainNavigation> {
           final finalText = (call.arguments?.toString() ?? '').trim();
           setState(() {
             _isListening = false;
+            _showVoiceOverlay = false;
             _liveTranscript = finalText;
           });
           if (finalText.isNotEmpty) {
@@ -340,6 +345,7 @@ class _MainNavigationState extends State<MainNavigation> {
           final err = call.arguments?.toString() ?? 'Unbekannter Fehler';
           setState(() {
             _isListening = false;
+            _showVoiceOverlay = true;
             _voiceHint = err;
           });
           break;
@@ -350,14 +356,32 @@ class _MainNavigationState extends State<MainNavigation> {
   Future<void> _toggleMicrophone() async {
     if (_isListening) {
       await _speechChannel.invokeMethod('stopListening');
-      setState(() => _isListening = false);
+      setState(() {
+        _isListening = false;
+        _showVoiceOverlay = false;
+      });
       return;
     }
+
     setState(() {
+      _showVoiceOverlay = true;
       _liveTranscript = '';
       _voiceHint = 'Starte Mikrofon...';
     });
-    await _speechChannel.invokeMethod('startListening');
+
+    try {
+      final rawRes = await _speechChannel.invokeMethod('startListening');
+      if (rawRes is Map && rawRes['status'] == 'permission_requested') {
+        setState(() {
+          _voiceHint = 'Bitte erlaube den Mikrofon-Zugriff im Android-Fenster...';
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _isListening = false;
+        _voiceHint = 'Fehler beim Starten: $e';
+      });
+    }
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
@@ -438,39 +462,47 @@ class _MainNavigationState extends State<MainNavigation> {
 
     return Scaffold(
       body: SafeArea(
+        bottom: false,
         child: Stack(
           children: [
             screens[_selectedIndex],
-            if (_isListening)
+            if (_showVoiceOverlay)
               Positioned(
                 left: 20,
                 right: 20,
                 bottom: 16,
                 child: Container(
-                  padding: const EdgeInsets.all(18),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                   decoration: BoxDecoration(
                     color: const Color(0xFF1E222B),
                     borderRadius: BorderRadius.circular(22),
                     boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 16, offset: Offset(0, 6))],
                   ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                  child: Row(
                     children: [
-                      Row(
-                        children: [
-                          const Icon(Icons.graphic_eq_rounded, color: Color(0xFFE56B55), size: 24),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              _liveTranscript.isNotEmpty ? _liveTranscript : _voiceHint,
-                              style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.close, color: Colors.white54, size: 20),
-                            onPressed: _toggleMicrophone,
-                          ),
-                        ],
+                      Icon(
+                        _isListening ? Icons.graphic_eq_rounded : Icons.mic_off_rounded,
+                        color: const Color(0xFFE56B55),
+                        size: 24,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          _liveTranscript.isNotEmpty ? _liveTranscript : _voiceHint,
+                          style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+                        onPressed: () {
+                          if (_isListening) {
+                            _speechChannel.invokeMethod('stopListening');
+                          }
+                          setState(() {
+                            _isListening = false;
+                            _showVoiceOverlay = false;
+                          });
+                        },
                       ),
                     ],
                   ),
@@ -480,36 +512,45 @@ class _MainNavigationState extends State<MainNavigation> {
         ),
       ),
       bottomNavigationBar: Container(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
         decoration: const BoxDecoration(
           color: Color(0xFF1E222B),
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
         ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceAround,
-          children: [
-            _buildNavItem(Icons.calendar_today_rounded, 'Kalender', 0),
-            GestureDetector(
-              onTap: _toggleMicrophone,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                padding: EdgeInsets.all(_isListening ? 18 : 14),
-                decoration: BoxDecoration(
-                  color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
-                  shape: BoxShape.circle,
-                  boxShadow: _isListening
-                      ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.5), blurRadius: 14, spreadRadius: 3)]
-                      : [],
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _buildNavItem(Icons.calendar_today_rounded, 'Kalender', 0),
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(40),
+                    onTap: _toggleMicrophone,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      padding: EdgeInsets.all(_isListening ? 18 : 15),
+                      decoration: BoxDecoration(
+                        color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
+                        shape: BoxShape.circle,
+                        boxShadow: _isListening
+                            ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.5), blurRadius: 14, spreadRadius: 3)]
+                            : [],
+                      ),
+                      child: Icon(
+                        _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
+                        color: _isListening ? Colors.black87 : Colors.white,
+                        size: 26,
+                      ),
+                    ),
+                  ),
                 ),
-                child: Icon(
-                  _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
-                  color: _isListening ? Colors.black87 : Colors.white,
-                  size: 26,
-                ),
-              ),
+                _buildNavItem(Icons.shopping_bag_outlined, 'Einkauf', 1),
+              ],
             ),
-            _buildNavItem(Icons.shopping_bag_outlined, 'Einkauf', 1),
-          ],
+          ),
         ),
       ),
     );
@@ -518,21 +559,25 @@ class _MainNavigationState extends State<MainNavigation> {
   Widget _buildNavItem(IconData icon, String label, int index) {
     final isSelected = _selectedIndex == index;
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () => setState(() => _selectedIndex = index),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: isSelected ? Colors.white : Colors.white54, size: 24),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: TextStyle(
-              color: isSelected ? Colors.white : Colors.white54,
-              fontSize: 12,
-              fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: isSelected ? Colors.white : Colors.white54, size: 24),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              style: TextStyle(
+                color: isSelected ? Colors.white : Colors.white54,
+                fontSize: 12,
+                fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
