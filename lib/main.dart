@@ -216,7 +216,7 @@ Aktuell geöffneter Tab: $tabHint
 Gesprochener Text: "$rawText"
 
 Analysiere den Text und extrahiere alle Termine und Einkaufsartikel.
-Ein Satz kann sowohl Termine als auch Einkaufsartikel enthalten.
+Ein Satz kann sowohl Termine als auch Einkaufsartikel enthalten. Ignoriere Füllwörter wie "Wir brauchen noch", "Wäre vielleicht auch noch gut", "Pack mal drauf".
 Regeln:
 - Termine: Berechne das genaue Datum im Format YYYY-MM-DD relativ zum aktuellen Datum ($todayStr). Wenn keine Uhrzeit genannt wurde, nutze "Ganztägig", sonst "HH:MM".
 - Einkäufe: Trenne verschiedene Produkte sauber in einzelne Einträge, behalte aber Mengen (z. B. "2 Liter Milch", "6 Eier") und zusammengehörige Begriffe (z. B. "Saure Sahne", "Griechischer Joghurt") zusammen.
@@ -233,51 +233,85 @@ Antworte ausschließlich mit validem JSON in exakt diesem Format:
 }
 ''';
 
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 10);
-    try {
-      final uri = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${Uri.encodeComponent(apiKey.trim())}',
-      );
-      final req = await client.postUrl(uri);
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode({
-        'contents': [
-          {
-            'parts': [
-              {'text': prompt}
-            ]
+    final endpoints = [
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
+    ];
+
+    String lastError = 'Unbekannter Fehler';
+    final cleanKey = apiKey.trim();
+
+    for (final baseUrl in endpoints) {
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 10);
+      try {
+        final uri = Uri.parse('$baseUrl?key=${Uri.encodeComponent(cleanKey)}');
+        final req = await client.postUrl(uri);
+        req.headers.contentType = ContentType.json;
+        req.write(jsonEncode({
+          'contents': [
+            {
+              'parts': [
+                {'text': prompt}
+              ]
+            }
+          ],
+          'generationConfig': {
+            'temperature': 0.1,
           }
-        ],
-        'generationConfig': {
-          'temperature': 0.1,
-          'responseMimeType': 'application/json',
+        }));
+
+        final res = await req.close().timeout(const Duration(seconds: 15));
+        final body = await res.transform(utf8.decoder).join();
+
+        if (res.statusCode == 404) {
+          lastError = 'HTTP 404 (Modell nicht gefunden)';
+          continue;
         }
-      }));
 
-      final res = await req.close().timeout(const Duration(seconds: 15));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode != 200) {
-        return {'error': 'HTTP ${res.statusCode}'};
+        if (res.statusCode != 200) {
+          String apiMsg = 'HTTP ${res.statusCode}';
+          try {
+            final errJson = jsonDecode(body);
+            final msg = errJson['error']?['message']?.toString();
+            if (msg != null && msg.isNotEmpty) {
+              apiMsg = 'HTTP ${res.statusCode}: $msg';
+            }
+          } catch (_) {}
+          return {'error': apiMsg};
+        }
+
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        final candidates = decoded['candidates'] as List<dynamic>?;
+        if (candidates == null || candidates.isEmpty) {
+          return {'error': 'Keine Antwort von Gemini'};
+        }
+
+        final content = candidates[0]['content'] as Map<String, dynamic>?;
+        final parts = content?['parts'] as List<dynamic>?;
+        if (parts == null || parts.isEmpty) {
+          return {'error': 'Leere Antwort von Gemini'};
+        }
+
+        String jsonText = (parts[0]['text'] ?? '').toString().trim();
+        jsonText = jsonText.replaceAll(RegExp(r'^```json\s*|\s*```$'), '').trim();
+        final firstBrace = jsonText.indexOf('{');
+        final lastBrace = jsonText.lastIndexOf('}');
+        if (firstBrace != -1 && lastBrace != -1 && lastBrace > firstBrace) {
+          jsonText = jsonText.substring(firstBrace, lastBrace + 1);
+        }
+
+        final parsed = jsonDecode(jsonText) as Map<String, dynamic>;
+        return parsed;
+      } catch (e) {
+        lastError = e.toString();
+      } finally {
+        client.close();
       }
-
-      final decoded = jsonDecode(body) as Map<String, dynamic>;
-      final candidates = decoded['candidates'] as List<dynamic>?;
-      if (candidates == null || candidates.isEmpty) return null;
-
-      final content = candidates[0]['content'] as Map<String, dynamic>?;
-      final parts = content?['parts'] as List<dynamic>?;
-      if (parts == null || parts.isEmpty) return null;
-
-      String jsonText = (parts[0]['text'] ?? '').toString().trim();
-      jsonText = jsonText.replaceAll(RegExp(r'^```json\s*|\s*```$'), '').trim();
-      final parsed = jsonDecode(jsonText) as Map<String, dynamic>;
-      return parsed;
-    } catch (e) {
-      return {'error': e.toString()};
-    } finally {
-      client.close();
     }
+
+    return {'error': lastError};
   }
 
   static bool isTerminCommand(String raw, int activeTabIndex) {
@@ -406,7 +440,7 @@ Antworte ausschließlich mit validem JSON in exakt diesem Format:
   }
 }
 
-// ==================== HAUPTNAVIGATION MIT MIKROFON & EINSTELLUNGEN ====================
+// ==================== HAUPTNAVIGATION MIT PUSH-TO-TALK & EINSTELLUNGEN ====================
 class MainNavigation extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -431,13 +465,24 @@ class _MainNavigationState extends State<MainNavigation> {
   int _refreshTick = 0;
 
   bool _isListening = false;
+  bool _isHoldingMic = false;
   bool _isAiProcessing = false;
   bool _showVoiceOverlay = false;
-  String _liveTranscript = '';
-  String _voiceHint = 'Tippe auf das Mikrofon und sprich...';
+
+  final List<String> _accumulatedSegments = [];
+  String _currentPartial = '';
+  String _voiceHint = 'Gedrückt halten zum Sprechen...';
 
   bool _aiEnabled = false;
   String _geminiApiKey = '';
+
+  String get _combinedTranscript {
+    final parts = [..._accumulatedSegments];
+    if (_currentPartial.trim().isNotEmpty) {
+      parts.add(_currentPartial.trim());
+    }
+    return parts.join(' ').trim();
+  }
 
   @override
   void initState() {
@@ -452,9 +497,9 @@ class _MainNavigationState extends State<MainNavigation> {
             _showVoiceOverlay = true;
             _isListening = status == 'listening' || status == 'processing';
             if (status == 'listening') {
-              _voiceHint = _aiEnabled && _geminiApiKey.isNotEmpty
-                  ? 'KI-Modus aktiv: Sprich frei (Termine & Einkäufe gemischt möglich)...'
-                  : 'Ich höre zu... (z. B. „Milch und Brot“ oder „Termin morgen 17 Uhr Arzt“)';
+              _voiceHint = _isHoldingMic
+                  ? 'Gedrückt halten & sprechen... (Loslassen zum Absenden)'
+                  : 'Ich höre zu...';
             } else if (status == 'processing') {
               _voiceHint = 'Verarbeite Sprache...';
             }
@@ -463,27 +508,64 @@ class _MainNavigationState extends State<MainNavigation> {
         case 'onSpeechPartial':
           setState(() {
             _showVoiceOverlay = true;
-            _liveTranscript = call.arguments?.toString() ?? '';
+            _currentPartial = call.arguments?.toString() ?? '';
           });
           break;
         case 'onSpeechResult':
-          final finalText = (call.arguments?.toString() ?? '').trim();
-          setState(() {
-            _isListening = false;
-            _showVoiceOverlay = false;
-            _liveTranscript = finalText;
-          });
-          if (finalText.isNotEmpty) {
-            await _handleVoiceText(finalText);
+          final segment = (call.arguments?.toString() ?? '').trim();
+          if (segment.isNotEmpty) {
+            _accumulatedSegments.add(segment);
+          }
+          _currentPartial = '';
+
+          if (_isHoldingMic) {
+            setState(() {
+              _isListening = true;
+              _showVoiceOverlay = true;
+            });
+            Future.delayed(const Duration(milliseconds: 120), () {
+              if (_isHoldingMic && mounted) {
+                _speechChannel.invokeMethod('startListening');
+              }
+            });
+          } else {
+            final fullText = _combinedTranscript;
+            _accumulatedSegments.clear();
+            setState(() {
+              _isListening = false;
+              _showVoiceOverlay = false;
+            });
+            if (fullText.isNotEmpty) {
+              await _handleVoiceText(fullText);
+            }
           }
           break;
         case 'onSpeechError':
           final err = call.arguments?.toString() ?? 'Unbekannter Fehler';
-          setState(() {
-            _isListening = false;
-            _showVoiceOverlay = true;
-            _voiceHint = err;
-          });
+          if (_isHoldingMic) {
+            Future.delayed(const Duration(milliseconds: 150), () {
+              if (_isHoldingMic && mounted) {
+                _speechChannel.invokeMethod('startListening');
+              }
+            });
+          } else {
+            final fullText = _combinedTranscript;
+            _accumulatedSegments.clear();
+            _currentPartial = '';
+            if (fullText.isNotEmpty) {
+              setState(() {
+                _isListening = false;
+                _showVoiceOverlay = false;
+              });
+              await _handleVoiceText(fullText);
+            } else {
+              setState(() {
+                _isListening = false;
+                _showVoiceOverlay = true;
+                _voiceHint = err;
+              });
+            }
+          }
           break;
       }
     });
@@ -615,20 +697,89 @@ class _MainNavigationState extends State<MainNavigation> {
     );
   }
 
-  Future<void> _toggleMicrophone() async {
-    if (_isListening) {
+  Future<void> _onMicHoldStart() async {
+    HapticFeedback.mediumImpact();
+    _accumulatedSegments.clear();
+    _currentPartial = '';
+    setState(() {
+      _isHoldingMic = true;
+      _isListening = true;
+      _showVoiceOverlay = true;
+      _voiceHint = 'Gedrückt halten & sprechen... (Loslassen zum Absenden)';
+    });
+
+    try {
+      final rawRes = await _speechChannel.invokeMethod('startListening');
+      if (rawRes is Map && rawRes['status'] == 'permission_requested') {
+        setState(() {
+          _isHoldingMic = false;
+          _voiceHint = 'Bitte erlaube den Mikrofon-Zugriff im Android-Fenster...';
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _isHoldingMic = false;
+        _isListening = false;
+        _voiceHint = 'Fehler beim Starten: $e';
+      });
+    }
+  }
+
+  Future<void> _onMicHoldEnd() async {
+    if (!_isHoldingMic) return;
+    HapticFeedback.lightImpact();
+    setState(() {
+      _isHoldingMic = false;
+      _voiceHint = 'Werte Aufnahme aus...';
+    });
+
+    try {
       await _speechChannel.invokeMethod('stopListening');
+    } catch (_) {}
+
+    Future.delayed(const Duration(milliseconds: 650), () async {
+      if (!mounted || _isHoldingMic) return;
+      final pendingText = _combinedTranscript;
+      if (pendingText.isNotEmpty) {
+        _accumulatedSegments.clear();
+        _currentPartial = '';
+        setState(() {
+          _isListening = false;
+          _showVoiceOverlay = false;
+        });
+        await _handleVoiceText(pendingText);
+      } else if (_isListening) {
+        setState(() {
+          _isListening = false;
+          _showVoiceOverlay = false;
+        });
+      }
+    });
+  }
+
+  Future<void> _toggleMicrophoneTap() async {
+    if (_isListening) {
+      _isHoldingMic = false;
+      await _speechChannel.invokeMethod('stopListening');
+      final pendingText = _combinedTranscript;
+      _accumulatedSegments.clear();
+      _currentPartial = '';
       setState(() {
         _isListening = false;
         _showVoiceOverlay = false;
       });
+      if (pendingText.isNotEmpty) {
+        await _handleVoiceText(pendingText);
+      }
       return;
     }
 
+    _accumulatedSegments.clear();
+    _currentPartial = '';
     setState(() {
+      _isHoldingMic = false;
       _showVoiceOverlay = true;
-      _liveTranscript = '';
-      _voiceHint = 'Starte Mikrofon...';
+      _voiceHint = 'Ich höre zu... (Oder gedrückt halten zum Sprechen)';
     });
 
     try {
@@ -647,7 +798,6 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
-    // 1. Wenn KI aktiviert & Key vorhanden -> Gemini nutzen
     if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
       setState(() {
         _isAiProcessing = true;
@@ -720,7 +870,6 @@ class _MainNavigationState extends State<MainNavigation> {
                 _selectedIndex = 1;
               }
               _refreshTick++;
-              _liveTranscript = '';
             });
 
             if (mounted && summaryParts.isNotEmpty) {
@@ -744,14 +893,14 @@ class _MainNavigationState extends State<MainNavigation> {
       } else if (aiResult != null && aiResult.containsKey('error') && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
+            duration: const Duration(seconds: 5),
             backgroundColor: const Color(0xFF1E222B),
-            content: Text('KI-Hinweis (${aiResult['error']}) – nutze Offline-Erkennung.'),
+            content: Text('KI-Fehler (${aiResult['error']}) – nutze Offline-Erkennung.'),
           ),
         );
       }
     }
 
-    // 2. Fallback: Offline-Parser
     final isTermin = VoiceCommandParser.isTerminCommand(spokenText, _selectedIndex);
 
     try {
@@ -767,7 +916,6 @@ class _MainNavigationState extends State<MainNavigation> {
         setState(() {
           _selectedIndex = 0;
           _refreshTick++;
-          _liveTranscript = '';
         });
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -791,7 +939,6 @@ class _MainNavigationState extends State<MainNavigation> {
         setState(() {
           _selectedIndex = 1;
           _refreshTick++;
-          _liveTranscript = '';
         });
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -830,6 +977,8 @@ class _MainNavigationState extends State<MainNavigation> {
       ),
     ];
 
+    final displayTranscript = _combinedTranscript;
+
     return Scaffold(
       body: SafeArea(
         bottom: false,
@@ -859,19 +1008,22 @@ class _MainNavigationState extends State<MainNavigation> {
                       else
                         Icon(
                           _isListening ? Icons.graphic_eq_rounded : Icons.mic_off_rounded,
-                          color: const Color(0xFFE56B55),
+                          color: _isHoldingMic ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
                           size: 24,
                         ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Text(
-                          _liveTranscript.isNotEmpty && !_isAiProcessing ? _liveTranscript : _voiceHint,
+                          displayTranscript.isNotEmpty && !_isAiProcessing ? displayTranscript : _voiceHint,
                           style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
                         ),
                       ),
                       IconButton(
                         icon: const Icon(Icons.close, color: Colors.white70, size: 20),
                         onPressed: () {
+                          _isHoldingMic = false;
+                          _accumulatedSegments.clear();
+                          _currentPartial = '';
                           if (_isListening) {
                             _speechChannel.invokeMethod('stopListening');
                           }
@@ -902,26 +1054,27 @@ class _MainNavigationState extends State<MainNavigation> {
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
                 _buildNavItem(Icons.calendar_today_rounded, 'Kalender', 0),
-                Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(40),
-                    onTap: _toggleMicrophone,
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      padding: EdgeInsets.all(_isListening ? 18 : 15),
-                      decoration: BoxDecoration(
-                        color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
-                        shape: BoxShape.circle,
-                        boxShadow: _isListening
-                            ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.5), blurRadius: 14, spreadRadius: 3)]
-                            : [],
-                      ),
-                      child: Icon(
-                        _isListening ? Icons.stop_rounded : Icons.mic_none_rounded,
-                        color: _isListening ? Colors.black87 : Colors.white,
-                        size: 26,
-                      ),
+                GestureDetector(
+                  onTap: _toggleMicrophoneTap,
+                  onLongPressStart: (_) => _onMicHoldStart(),
+                  onLongPressEnd: (_) => _onMicHoldEnd(),
+                  onLongPressCancel: () => _onMicHoldEnd(),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    padding: EdgeInsets.all(_isListening ? 20 : 15),
+                    decoration: BoxDecoration(
+                      color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
+                      shape: BoxShape.circle,
+                      boxShadow: _isListening
+                          ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.55), blurRadius: 16, spreadRadius: 4)]
+                          : [],
+                    ),
+                    child: Icon(
+                      _isHoldingMic
+                          ? Icons.mic_rounded
+                          : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
+                      color: _isListening ? Colors.black87 : Colors.white,
+                      size: _isHoldingMic ? 30 : 26,
                     ),
                   ),
                 ),
