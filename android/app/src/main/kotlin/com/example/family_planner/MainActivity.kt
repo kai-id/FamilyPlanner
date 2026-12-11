@@ -37,7 +37,7 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     try {
-                        val list = mutableListOf>()
+                        val list = mutableListOf<Map<String, Any>>()
                         val projection = arrayOf(
                             CalendarContract.Calendars._ID,
                             CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
@@ -81,9 +81,9 @@ class MainActivity : FlutterActivity() {
                     }
                     try {
                         val startMillis = call.argument<Number>("startMillis")?.toLong()
-                            ?: (System.currentTimeMillis() - 30L * 24 * 3600 * 1000)
+                            ?: (System.currentTimeMillis() - 35L * 24 * 3600 * 1000)
                         val endMillis = call.argument<Number>("endMillis")?.toLong()
-                            ?: (System.currentTimeMillis() + 60L * 24 * 3600 * 1000)
+                            ?: (System.currentTimeMillis() + 65L * 24 * 3600 * 1000)
 
                         var calendarsCount = 0
                         contentResolver.query(
@@ -96,7 +96,7 @@ class MainActivity : FlutterActivity() {
                             calendarsCount = c.count
                         }
 
-                        val eventsList = mutableListOf>()
+                        val eventsList = mutableListOf<Map<String, Any>>()
                         val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
                         ContentUris.appendId(builder, startMillis)
                         ContentUris.appendId(builder, endMillis)
