@@ -52,7 +52,6 @@ class FamilySettingsStore {
     final prefs = await SharedPreferences.getInstance();
     final cacheKey = '${_membersKey}_$familieCode';
 
-    // 1. Zuerst aus Supabase laden (damit alle Geräte dieselben Mitglieder & Farben haben)
     try {
       final row = await Supabase.instance.client
           .from('familien_einstellungen')
@@ -71,11 +70,8 @@ class FamilySettingsStore {
           return cloudMembers;
         }
       }
-    } catch (_) {
-      // Falls Tabelle noch nicht existiert oder offline: lokalen Cache nutzen
-    }
+    } catch (_) {}
 
-    // 2. Lokaler Cache
     final raw = prefs.getString(cacheKey) ?? prefs.getString(_membersKey);
     if (raw != null && raw.isNotEmpty) {
       try {
@@ -1010,7 +1006,6 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _openSettingsDialog() async {
-    // Vor dem Öffnen frische Familienmitglieder aus Supabase ziehen
     final latestMembers = await FamilySettingsStore.loadMembers(
       familieCode: widget.familieCode,
       fallbackCreator: widget.meinName,
@@ -1019,7 +1014,6 @@ class _MainNavigationState extends State<MainNavigation> {
       setState(() => _familyMembers = latestMembers);
     }
 
-    // Schreibbare Kalender vom Gerät laden
     final calResult = await SystemCalendarHelper.fetchWritableCalendars();
     List<WritableCalendarInfo> availableCalendars = calResult.calendars;
     String? calendarLoadError = calResult.error;
@@ -1067,7 +1061,6 @@ class _MainNavigationState extends State<MainNavigation> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // 1. FAMILIENMITGLIEDER & FARBEN (CLOUD-SYNCHRONISIERT)
                   const Text(
                     'FAMILIENMITGLIEDER & FARBEN (GETEILT)',
                     style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
@@ -1182,7 +1175,6 @@ class _MainNavigationState extends State<MainNavigation> {
                   ),
                   const Divider(height: 24),
 
-                  // 2. GOOGLE KALENDER SYNC + UNTERKALENDER-AUSWAHL
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     activeColor: const Color(0xFFE56B55),
@@ -1265,7 +1257,6 @@ class _MainNavigationState extends State<MainNavigation> {
                   ],
                   const Divider(height: 20),
 
-                  // 3. KI-SPRACHERKENNUNG
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     activeColor: const Color(0xFFE56B55),
@@ -1853,7 +1844,7 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 }
 
-// ==================== KALENDER SCREEN (MONAT, WOCHE & AGENDA) ====================
+// ==================== KALENDER SCREEN (MONAT AUSZIEHBAR, WOCHE & AGENDA) ====================
 class KalenderScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -1887,6 +1878,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   final _supabase = Supabase.instance.client;
   DateTime _selectedDate = DateTime.now();
   String _viewMode = 'Monat';
+  bool _isMonthExpanded = false; // Nach unten wischen -> Termine direkt im Raster
   bool _isLoading = true;
   String _debugText = 'Lade...';
 
@@ -2031,6 +2023,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
         result.add({
           'id': row['id'],
           'titel': row['titel'] ?? '',
+          'person': person,
           'zeit': '${row['uhrzeit'] ?? ''} • $person (Geteilt)',
           'sortKey': row['uhrzeit'] ?? '00:00',
           'farbe': baseColor.withOpacity(0.18),
@@ -2082,6 +2075,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
       result.add({
         'id': null,
         'titel': title,
+        'person': calName,
         'zeit': zeitText,
         'sortKey': sortKey,
         'farbe': const Color(0xFFD9EDE4),
@@ -2230,144 +2224,378 @@ class _KalenderScreenState extends State<KalenderScreen> {
     final daysInMonth = DateUtils.getDaysInMonth(_selectedDate.year, _selectedDate.month);
     final firstWeekdayOffset = DateTime(_selectedDate.year, _selectedDate.month, 1).weekday - 1;
     final totalCells = firstWeekdayOffset + daysInMonth;
+    final rowCount = (totalCells / 7).ceil();
+    final paddedCells = rowCount * 7;
     final tagesTermine = _eventsForDay(_selectedDate);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragEnd: (details) {
+        final v = details.primaryVelocity ?? 0;
+        if (v > 180 && !_isMonthExpanded) {
+          // Nach unten gewischt -> Kalender groß aufziehen & Termine direkt im Raster zeigen
+          HapticFeedback.selectionClick();
+          setState(() => _isMonthExpanded = true);
+        } else if (v < -180 && _isMonthExpanded) {
+          // Nach oben gewischt -> Kalender wieder kompakt mit Tagesliste darunter
+          HapticFeedback.selectionClick();
+          setState(() => _isMonthExpanded = false);
+        }
+      },
+      onHorizontalDragEnd: (details) {
+        final v = details.primaryVelocity ?? 0;
+        if (v < -250) {
+          setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + 1, 1));
+          _refreshAll();
+        } else if (v > 250) {
+          setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month - 1, 1));
+          _refreshAll();
+        }
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                children: [
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    icon: const Icon(Icons.chevron_left_rounded, size: 24),
+                    onPressed: () {
+                      setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month - 1, 1));
+                      _refreshAll();
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '${_monate[_selectedDate.month - 1]} ${_selectedDate.year}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    icon: const Icon(Icons.chevron_right_rounded, size: 24),
+                    onPressed: () {
+                      setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + 1, 1));
+                      _refreshAll();
+                    },
+                  ),
+                ],
+              ),
+              Row(
+                children: [
+                  GestureDetector(
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      setState(() => _isMonthExpanded = !_isMonthExpanded);
+                    },
+                    child: Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: _isMonthExpanded ? const Color(0xFFF3D078) : const Color(0xFFEBE8DF),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _isMonthExpanded ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
+                            size: 14,
+                            color: Colors.black87,
+                          ),
+                          const SizedBox(width: 3),
+                          Text(
+                            _isMonthExpanded ? 'Liste' : 'Vollbild',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: () {
+                      setState(() => _selectedDate = DateTime.now());
+                      _refreshAll();
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                      decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
+                      child: const Text('Heute', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: _wochentageKurz.map((wt) => Expanded(
+              child: Center(
+                child: Text(wt, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black45)),
+              ),
+            )).toList(),
+          ),
+          const SizedBox(height: 4),
+
+          // KALENDER-RASTER (Kompakt mit Punkten ODER Vollbild mit Termin-Namen direkt in den Feldern)
+          if (_isMonthExpanded)
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final cellWidth = constraints.maxWidth / 7;
+                  final cellHeight = (constraints.maxHeight - 24) / rowCount;
+                  final aspect = (cellWidth / cellHeight).clamp(0.45, 2.0);
+                  final maxBadges = cellHeight > 95 ? 4 : (cellHeight > 72 ? 3 : 2);
+
+                  return Column(
+                    children: [
+                      Expanded(
+                        child: GridView.builder(
+                          physics: const NeverScrollableScrollPhysics(),
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 7,
+                            childAspectRatio: aspect,
+                          ),
+                          itemCount: paddedCells,
+                          itemBuilder: (context, index) {
+                            if (index < firstWeekdayOffset || index >= totalCells) {
+                              return Container(
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: Colors.black.withOpacity(0.05), width: 0.5),
+                                ),
+                              );
+                            }
+                            final day = index - firstWeekdayOffset + 1;
+                            final cellDate = DateTime(_selectedDate.year, _selectedDate.month, day);
+                            final isSelected = day == _selectedDate.day;
+                            final isToday = _isSameDay(cellDate, DateTime.now());
+                            final dayEvents = _eventsForDay(cellDate);
+
+                            return GestureDetector(
+                              onTap: () {
+                                setState(() {
+                                  _selectedDate = cellDate;
+                                  _isMonthExpanded = false; // Tippen öffnet Detail-Liste des Tages
+                                });
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(2, 3, 2, 2),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? const Color(0xFFF3D078).withOpacity(0.28)
+                                      : Colors.white.withOpacity(0.65),
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? const Color(0xFFE56B55)
+                                        : Colors.black.withOpacity(0.07),
+                                    width: isSelected ? 1.2 : 0.5,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    Center(
+                                      child: Container(
+                                        width: 20,
+                                        height: 20,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: isToday
+                                              ? const Color(0xFFE56B55)
+                                              : Colors.transparent,
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Text(
+                                          '$day',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: (isToday || isSelected) ? FontWeight.w800 : FontWeight.w600,
+                                            color: isToday ? Colors.white : Colors.black87,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    ...dayEvents.take(maxBadges).map((ev) {
+                                      final Color dotColor = ev['punkt'] as Color;
+                                      final String rawTitle = (ev['titel'] ?? '').toString();
+                                      final String person = (ev['person'] ?? '').toString();
+                                      final label = ev['isCloud'] == true && person.isNotEmpty
+                                          ? '$rawTitle'
+                                          : rawTitle;
+                                      return Container(
+                                        margin: const EdgeInsets.only(bottom: 2),
+                                        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1.5),
+                                        decoration: BoxDecoration(
+                                          color: dotColor.withOpacity(0.22),
+                                          borderRadius: BorderRadius.circular(4),
+                                          border: Border(
+                                            left: BorderSide(color: dotColor, width: 2.5),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 9.5,
+                                            height: 1.15,
+                                            fontWeight: FontWeight.w700,
+                                            color: Color(0xFF1E222B),
+                                          ),
+                                        ),
+                                      );
+                                    }),
+                                    if (dayEvents.length > maxBadges)
+                                      Text(
+                                        '+${dayEvents.length - maxBadges} mehr',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.black54,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.black26,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text(
+                              'Nach oben wischen oder Tag tippen für Liste',
+                              style: TextStyle(fontSize: 10.5, color: Colors.black45, fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            )
+          else ...[
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, childAspectRatio: 1.2),
+              itemCount: totalCells,
+              itemBuilder: (context, index) {
+                if (index < firstWeekdayOffset) return const SizedBox.shrink();
+                final day = index - firstWeekdayOffset + 1;
+                final cellDate = DateTime(_selectedDate.year, _selectedDate.month, day);
+                final isSelected = day == _selectedDate.day;
+                final isToday = _isSameDay(cellDate, DateTime.now());
+                final dayEvents = _eventsForDay(cellDate);
+
+                return GestureDetector(
+                  onTap: () => setState(() => _selectedDate = cellDate),
+                  child: Container(
+                    margin: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? const Color(0xFFE56B55)
+                          : (isToday ? const Color(0xFFEBE8DF) : Colors.transparent),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          '$day',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: isSelected ? Colors.white : Colors.black87,
+                            fontWeight: (isSelected || isToday) ? FontWeight.bold : FontWeight.normal,
+                          ),
+                        ),
+                        if (dayEvents.isNotEmpty)
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: dayEvents.take(3).map((ev) => Container(
+                              margin: const EdgeInsets.only(top: 2, left: 1, right: 1),
+                              width: 4,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: isSelected ? Colors.white : (ev['punkt'] as Color),
+                                shape: BoxShape.circle,
+                              ),
+                            )).toList(),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+            // Dezenter Wisch-Griff zum Aufziehen
+            GestureDetector(
+              onTap: () {
+                HapticFeedback.selectionClick();
+                setState(() => _isMonthExpanded = true);
+              },
+              child: Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 6),
+                child: Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ),
+              ),
+            ),
             Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                IconButton(
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  icon: const Icon(Icons.chevron_left_rounded, size: 24),
-                  onPressed: () {
-                    setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month - 1, 1));
-                    _refreshAll();
-                  },
-                ),
-                const SizedBox(width: 8),
                 Text(
-                  '${_monate[_selectedDate.month - 1]} ${_selectedDate.year}',
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  'TERMINE AM ${_selectedDate.day}.${_selectedDate.month}.${_selectedDate.year}',
+                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
                 ),
-                const SizedBox(width: 8),
-                IconButton(
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  icon: const Icon(Icons.chevron_right_rounded, size: 24),
-                  onPressed: () {
-                    setState(() => _selectedDate = DateTime(_selectedDate.year, _selectedDate.month + 1, 1));
-                    _refreshAll();
-                  },
+                Flexible(
+                  child: Text(_debugText, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.black45)),
                 ),
               ],
             ),
-            GestureDetector(
-              onTap: () {
-                setState(() => _selectedDate = DateTime.now());
-                _refreshAll();
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                decoration: BoxDecoration(border: Border.all(color: Colors.black26), borderRadius: BorderRadius.circular(14)),
-                child: const Text('Heute', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-              ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: _isLoading && tagesTermine.isEmpty
+                  ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                  : tagesTermine.isEmpty
+                      ? const Center(
+                          child: Text('Keine Termine an diesem Tag.', style: TextStyle(color: Colors.black45, fontSize: 13)),
+                        )
+                      : ListView.builder(
+                          itemCount: tagesTermine.length,
+                          itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
+                        ),
             ),
           ],
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: _wochentageKurz.map((wt) => Expanded(
-            child: Center(
-              child: Text(wt, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black45)),
-            ),
-          )).toList(),
-        ),
-        const SizedBox(height: 4),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, childAspectRatio: 1.2),
-          itemCount: totalCells,
-          itemBuilder: (context, index) {
-            if (index < firstWeekdayOffset) return const SizedBox.shrink();
-            final day = index - firstWeekdayOffset + 1;
-            final cellDate = DateTime(_selectedDate.year, _selectedDate.month, day);
-            final isSelected = day == _selectedDate.day;
-            final isToday = _isSameDay(cellDate, DateTime.now());
-            final dayEvents = _eventsForDay(cellDate);
-
-            return GestureDetector(
-              onTap: () => setState(() => _selectedDate = cellDate),
-              child: Container(
-                margin: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: isSelected
-                      ? const Color(0xFFE56B55)
-                      : (isToday ? const Color(0xFFEBE8DF) : Colors.transparent),
-                  shape: BoxShape.circle,
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      '$day',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: isSelected ? Colors.white : Colors.black87,
-                        fontWeight: (isSelected || isToday) ? FontWeight.bold : FontWeight.normal,
-                      ),
-                    ),
-                    if (dayEvents.isNotEmpty)
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: dayEvents.take(3).map((ev) => Container(
-                          margin: const EdgeInsets.only(top: 2, left: 1, right: 1),
-                          width: 4,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: isSelected ? Colors.white : (ev['punkt'] as Color),
-                            shape: BoxShape.circle,
-                          ),
-                        )).toList(),
-                      ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
-        const SizedBox(height: 8),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              'TERMINE AM ${_selectedDate.day}.${_selectedDate.month}.${_selectedDate.year}',
-              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
-            ),
-            Flexible(
-              child: Text(_debugText, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.black45)),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Expanded(
-          child: _isLoading && tagesTermine.isEmpty
-              ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
-              : tagesTermine.isEmpty
-                  ? const Center(
-                      child: Text('Keine Termine an diesem Tag.', style: TextStyle(color: Colors.black45, fontSize: 13)),
-                    )
-                  : ListView.builder(
-                      itemCount: tagesTermine.length,
-                      itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
-                    ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
