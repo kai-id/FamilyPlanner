@@ -16,10 +16,123 @@ jobs:
       - name: Projekt-Struktur erstellen & Plugins hinzufügen
         run: |
           flutter create . --platforms=android --project-name family_planner
-          flutter pub add device_calendar supabase_flutter shared_preferences
-      - name: Berechtigungen in Android eintragen
+          flutter pub add supabase_flutter shared_preferences
+      - name: Nativen Android-Kalenderzugriff (Kotlin) & Berechtigungen einrichten
         run: |
           sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET" \/>\n    <uses-permission android:name="android.permission.READ_CALENDAR" \/>\n    <uses-permission android:name="android.permission.WRITE_CALENDAR" \/>\n    <application/' android/app/src/main/AndroidManifest.xml
+          cat << 'EOF' > android/app/src/main/kotlin/com/example/family_planner/MainActivity.kt
+          package com.example.family_planner
+
+          import android.Manifest
+          import android.content.ContentUris
+          import android.content.pm.PackageManager
+          import android.provider.CalendarContract
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private val CHANNEL = "family_planner/native_calendar"
+              private var pendingResult: MethodChannel.Result? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+                      if (call.method == "getEvents") {
+                          val startMillis = call.argument<Number>("startMillis")?.toLong() ?: 0L
+                          val endMillis = call.argument<Number>("endMillis")?.toLong() ?: 0L
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+                              pendingResult = result
+                              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR), 1001)
+                          } else {
+                              result.success(fetchNativeCalendarData(startMillis, endMillis))
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 1001 && pendingResult != null) {
+                      val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                      if (granted) {
+                          val now = System.currentTimeMillis()
+                          pendingResult?.success(fetchNativeCalendarData(now - 30L * 86400000L, now + 60L * 86400000L))
+                      } else {
+                          pendingResult?.success(mapOf("error" to "Berechtigung verweigert", "calendarsCount" to 0, "events" to emptyList<Map<String, Any>>()))
+                      }
+                      pendingResult = null
+                  }
+              }
+
+              private fun fetchNativeCalendarData(startMillis: Long, endMillis: Long): Map<String, Any> {
+                  val eventsList = mutableListOf<Map<String, Any>>()
+                  var calCount = 0
+                  try {
+                      val calCursor = contentResolver.query(
+                          CalendarContract.Calendars.CONTENT_URI,
+                          arrayOf(CalendarContract.Calendars._ID),
+                          null, null, null
+                      )
+                      calCount = calCursor?.count ?: 0
+                      calCursor?.close()
+
+                      val builder = CalendarContract.Instances.CONTENT_URI.buildUpon()
+                      ContentUris.appendId(builder, startMillis)
+                      ContentUris.appendId(builder, endMillis)
+
+                      val projection = arrayOf(
+                          CalendarContract.Instances.TITLE,
+                          CalendarContract.Instances.BEGIN,
+                          CalendarContract.Instances.END,
+                          CalendarContract.Instances.ALL_DAY,
+                          CalendarContract.Instances.CALENDAR_DISPLAY_NAME
+                      )
+
+                      val cursor = contentResolver.query(
+                          builder.build(),
+                          projection,
+                          null,
+                          null,
+                          CalendarContract.Instances.BEGIN + " ASC"
+                      )
+
+                      cursor?.use {
+                          val idxTitle = it.getColumnIndex(CalendarContract.Instances.TITLE)
+                          val idxBegin = it.getColumnIndex(CalendarContract.Instances.BEGIN)
+                          val idxEnd = it.getColumnIndex(CalendarContract.Instances.END)
+                          val idxAllDay = it.getColumnIndex(CalendarContract.Instances.ALL_DAY)
+                          val idxCalName = it.getColumnIndex(CalendarContract.Instances.CALENDAR_DISPLAY_NAME)
+
+                          while (it.moveToNext()) {
+                              val title = if (idxTitle >= 0) it.getString(idxTitle) ?: "Ohne Titel" else "Ohne Titel"
+                              val begin = if (idxBegin >= 0) it.getLong(idxBegin) else 0L
+                              val end = if (idxEnd >= 0) it.getLong(idxEnd) else begin
+                              val allDay = if (idxAllDay >= 0) it.getInt(idxAllDay) == 1 else false
+                              val calName = if (idxCalName >= 0) it.getString(idxCalName) ?: "Kalender" else "Kalender"
+
+                              eventsList.add(
+                                  mapOf(
+                                      "title" to title,
+                                      "begin" to begin,
+                                      "end" to end,
+                                      "allDay" to allDay,
+                                      "calendarName" to calName
+                                  )
+                              )
+                          }
+                      }
+                  } catch (e: Exception) {
+                      return mapOf("error" to (e.message ?: "Unbekannter Fehler"), "calendarsCount" to calCount, "events" to eventsList)
+                  }
+                  return mapOf("calendarsCount" to calCount, "events" to eventsList)
+              }
+          }
+          EOF
       - name: APK bauen
         run: |
           flutter pub get
@@ -29,4 +142,3 @@ jobs:
         with:
           name: Familien-App-APK
           path: build/app/outputs/flutter-apk/app-release.apk
-          
