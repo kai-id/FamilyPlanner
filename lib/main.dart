@@ -213,15 +213,47 @@ class VoiceCommandParser {
 Heute: $todayStr | Tab: $tabHint | Text: "$rawText"
 Extrahiere Termine und Einkäufe (ohne Füllwörter wie "wir brauchen noch", "vielleicht auch").
 Termine: datum als YYYY-MM-DD, uhrzeit als HH:MM oder "Ganztägig".
-Einkäufe: Produkte trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch", "Saure Sahne"), kategorie nur "Supermarkt", "Drogerie" oder "Bäcker".
-JSON-Format: {"termine":[{"titel":"","datum":"YYYY-MM-DD","uhrzeit":"HH:MM"}],"einkauefe":[{"name":"","kategorie":"Supermarkt"}]}
+Einkäufe: Produkte einzeln trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch", "Saure Sahne").
 ''';
 
     final endpoints = [
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
     ];
+
+    final responseSchema = {
+      'type': 'OBJECT',
+      'properties': {
+        'termine': {
+          'type': 'ARRAY',
+          'items': {
+            'type': 'OBJECT',
+            'properties': {
+              'titel': {'type': 'STRING'},
+              'datum': {'type': 'STRING'},
+              'uhrzeit': {'type': 'STRING'},
+            },
+            'required': ['titel', 'datum', 'uhrzeit'],
+          },
+        },
+        'einkauefe': {
+          'type': 'ARRAY',
+          'items': {
+            'type': 'OBJECT',
+            'properties': {
+              'name': {'type': 'STRING'},
+              'kategorie': {
+                'type': 'STRING',
+                'enum': ['Supermarkt', 'Drogerie', 'Bäcker'],
+              },
+            },
+            'required': ['name', 'kategorie'],
+          },
+        },
+      },
+      'required': ['termine', 'einkauefe'],
+    };
 
     String lastError = 'Unbekannter Fehler';
     final cleanKey = apiKey.trim();
@@ -238,6 +270,7 @@ JSON-Format: {"termine":[{"titel":"","datum":"YYYY-MM-DD","uhrzeit":"HH:MM"}],"e
           'temperature': 0.0,
           'maxOutputTokens': 512,
           'responseMimeType': 'application/json',
+          'responseSchema': responseSchema,
         };
         if (baseUrl.contains('2.5')) {
           genConfig['thinkingConfig'] = {'thinkingBudget': 0};
@@ -602,7 +635,7 @@ class _MainNavigationState extends State<MainNavigation> {
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   activeColor: const Color(0xFFE56B55),
-                  title: const Text('KI-Spracherkennung (Gemini)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                  title: const Text('KI-Spracherkennung (Gemini 3.5 Lite)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
                   subtitle: const Text(
                     'Erkennt komplexe Sätze, Mengen, Kategorien und gemischte Termine/Einkäufe.',
                     style: TextStyle(fontSize: 12),
