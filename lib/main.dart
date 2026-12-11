@@ -210,32 +210,16 @@ class VoiceCommandParser {
     final tabHint = activeTabIndex == 0 ? 'Kalender' : 'Einkauf';
 
     final prompt = '''
-Du bist der Sprach-Assistent einer deutschen Familien-App.
-Aktuelles Datum: $todayStr
-Aktuell geöffneter Tab: $tabHint
-Gesprochener Text: "$rawText"
-
-Analysiere den Text und extrahiere alle Termine und Einkaufsartikel.
-Ein Satz kann sowohl Termine als auch Einkaufsartikel enthalten. Ignoriere Füllwörter wie "Wir brauchen noch", "Wäre vielleicht auch noch gut", "Pack mal drauf".
-Regeln:
-- Termine: Berechne das genaue Datum im Format YYYY-MM-DD relativ zum aktuellen Datum ($todayStr). Wenn keine Uhrzeit genannt wurde, nutze "Ganztägig", sonst "HH:MM".
-- Einkäufe: Trenne verschiedene Produkte sauber in einzelne Einträge, behalte aber Mengen (z. B. "2 Liter Milch", "6 Eier") und zusammengehörige Begriffe (z. B. "Saure Sahne", "Griechischer Joghurt") zusammen.
-- Ordne jedem Einkaufsartikel exakt eine dieser Kategorien zu: "Supermarkt", "Drogerie" oder "Bäcker".
-
-Antworte ausschließlich mit validem JSON in exakt diesem Format:
-{
-  "termine": [
-    {"titel": "Kinderarzt", "datum": "YYYY-MM-DD", "uhrzeit": "15:00"}
-  ],
-  "einkauefe": [
-    {"name": "2 Liter Milch", "kategorie": "Supermarkt"}
-  ]
-}
+Heute: $todayStr | Tab: $tabHint | Text: "$rawText"
+Extrahiere Termine und Einkäufe (ohne Füllwörter wie "wir brauchen noch", "vielleicht auch").
+Termine: datum als YYYY-MM-DD, uhrzeit als HH:MM oder "Ganztägig".
+Einkäufe: Produkte trennen, Mengen/Sorten behalten (z.B. "2 Liter Milch", "Saure Sahne"), kategorie nur "Supermarkt", "Drogerie" oder "Bäcker".
+JSON-Format: {"termine":[{"titel":"","datum":"YYYY-MM-DD","uhrzeit":"HH:MM"}],"einkauefe":[{"name":"","kategorie":"Supermarkt"}]}
 ''';
 
     final endpoints = [
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent',
     ];
 
@@ -244,11 +228,21 @@ Antworte ausschließlich mit validem JSON in exakt diesem Format:
 
     for (final baseUrl in endpoints) {
       final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 10);
+      client.connectionTimeout = const Duration(seconds: 6);
       try {
         final uri = Uri.parse('$baseUrl?key=${Uri.encodeComponent(cleanKey)}');
         final req = await client.postUrl(uri);
         req.headers.contentType = ContentType.json;
+
+        final Map<String, dynamic> genConfig = {
+          'temperature': 0.0,
+          'maxOutputTokens': 512,
+          'responseMimeType': 'application/json',
+        };
+        if (baseUrl.contains('2.5')) {
+          genConfig['thinkingConfig'] = {'thinkingBudget': 0};
+        }
+
         req.write(jsonEncode({
           'contents': [
             {
@@ -257,12 +251,10 @@ Antworte ausschließlich mit validem JSON in exakt diesem Format:
               ]
             }
           ],
-          'generationConfig': {
-            'temperature': 0.1,
-          }
+          'generationConfig': genConfig,
         }));
 
-        final res = await req.close().timeout(const Duration(seconds: 15));
+        final res = await req.close().timeout(const Duration(seconds: 10));
         final body = await res.transform(utf8.decoder).join();
 
         if (res.statusCode == 404) {
@@ -737,7 +729,7 @@ class _MainNavigationState extends State<MainNavigation> {
       await _speechChannel.invokeMethod('stopListening');
     } catch (_) {}
 
-    Future.delayed(const Duration(milliseconds: 650), () async {
+    Future.delayed(const Duration(milliseconds: 250), () async {
       if (!mounted || _isHoldingMic) return;
       final pendingText = _combinedTranscript;
       if (pendingText.isNotEmpty) {
