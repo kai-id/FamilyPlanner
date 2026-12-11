@@ -42,10 +42,41 @@ const List<int> familyColorPalette = [
 class FamilySettingsStore {
   static const _membersKey = 'family_members_v1';
   static const _syncGoogleCalKey = 'sync_google_calendar_enabled';
+  static const _targetCalendarIdKey = 'target_google_calendar_id';
+  static const _targetCalendarNameKey = 'target_google_calendar_name';
 
-  static Future<List<FamilyMember>> loadMembers(String fallbackCreator) async {
+  static Future<List<FamilyMember>> loadMembers({
+    required String familieCode,
+    required String fallbackCreator,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_membersKey);
+    final cacheKey = '${_membersKey}_$familieCode';
+
+    // 1. Zuerst aus Supabase laden (damit alle Geräte dieselben Mitglieder & Farben haben)
+    try {
+      final row = await Supabase.instance.client
+          .from('familien_einstellungen')
+          .select('members')
+          .eq('familie_code', familieCode)
+          .maybeSingle();
+
+      if (row != null && row['members'] is List) {
+        final rawList = row['members'] as List<dynamic>;
+        final cloudMembers = rawList
+            .map((e) => FamilyMember.fromJson(Map<String, dynamic>.from(e as Map)))
+            .where((m) => m.name.trim().isNotEmpty)
+            .toList();
+        if (cloudMembers.isNotEmpty) {
+          await prefs.setString(cacheKey, jsonEncode(cloudMembers.map((m) => m.toJson()).toList()));
+          return cloudMembers;
+        }
+      }
+    } catch (_) {
+      // Falls Tabelle noch nicht existiert oder offline: lokalen Cache nutzen
+    }
+
+    // 2. Lokaler Cache
+    final raw = prefs.getString(cacheKey) ?? prefs.getString(_membersKey);
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw) as List<dynamic>;
@@ -56,14 +87,31 @@ class FamilySettingsStore {
         if (list.isNotEmpty) return list;
       } catch (_) {}
     }
+
     return [
       FamilyMember(name: fallbackCreator, colorValue: familyColorPalette[0]),
     ];
   }
 
-  static Future<void> saveMembers(List<FamilyMember> members) async {
+  static Future<String?> saveMembers({
+    required String familieCode,
+    required List<FamilyMember> members,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_membersKey, jsonEncode(members.map((m) => m.toJson()).toList()));
+    final encoded = jsonEncode(members.map((m) => m.toJson()).toList());
+    await prefs.setString('${_membersKey}_$familieCode', encoded);
+    await prefs.setString(_membersKey, encoded);
+
+    try {
+      await Supabase.instance.client.from('familien_einstellungen').upsert({
+        'familie_code': familieCode,
+        'members': members.map((m) => m.toJson()).toList(),
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      });
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
   }
 
   static Future<bool> loadGoogleCalSync() async {
@@ -75,13 +123,81 @@ class FamilySettingsStore {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_syncGoogleCalKey, enabled);
   }
+
+  static Future<int?> loadTargetCalendarId() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_targetCalendarIdKey);
+  }
+
+  static Future<String?> loadTargetCalendarName() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_targetCalendarNameKey);
+  }
+
+  static Future<void> saveTargetCalendar(int? id, String? name) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (id == null) {
+      await prefs.remove(_targetCalendarIdKey);
+      await prefs.remove(_targetCalendarNameKey);
+    } else {
+      await prefs.setInt(_targetCalendarIdKey, id);
+      if (name != null) await prefs.setString(_targetCalendarNameKey, name);
+    }
+  }
 }
 
 // ==================== SYSTEM-KALENDER HELFER ====================
+class WritableCalendarInfo {
+  final int id;
+  final String name;
+  final String accountName;
+  final String accountType;
+  final bool isPrimary;
+
+  const WritableCalendarInfo({
+    required this.id,
+    required this.name,
+    required this.accountName,
+    required this.accountType,
+    required this.isPrimary,
+  });
+
+  String get displayLabel {
+    final acc = accountName.isNotEmpty ? ' ($accountName)' : '';
+    return '$name$acc';
+  }
+}
+
 class SystemCalendarHelper {
   static const _channel = MethodChannel('family_planner/native_calendar');
   static const _exportedIdsPref = 'exported_google_event_ids_v1';
   static const _syncTag = '[Familienplaner]';
+
+  static Future<({List<WritableCalendarInfo> calendars, String? error})> fetchWritableCalendars() async {
+    try {
+      final rawRes = await _channel.invokeMethod('getCalendars');
+      if (rawRes is Map) {
+        if (rawRes['error'] != null) {
+          return (calendars: <WritableCalendarInfo>[], error: rawRes['error'].toString());
+        }
+        final rawList = (rawRes['calendars'] as List<dynamic>?) ?? [];
+        final list = rawList.map((e) {
+          final m = Map<String, dynamic>.from(e as Map);
+          return WritableCalendarInfo(
+            id: (m['id'] as num?)?.toInt() ?? -1,
+            name: (m['name'] ?? 'Kalender').toString(),
+            accountName: (m['accountName'] ?? '').toString(),
+            accountType: (m['accountType'] ?? '').toString(),
+            isPrimary: m['isPrimary'] == true,
+          );
+        }).where((c) => c.id > 0).toList();
+        return (calendars: list, error: null);
+      }
+      return (calendars: <WritableCalendarInfo>[], error: 'Keine Antwort vom Android-Kalender');
+    } catch (e) {
+      return (calendars: <WritableCalendarInfo>[], error: e.toString());
+    }
+  }
 
   static Future<Set<int>> loadExportedSystemIds() async {
     final prefs = await SharedPreferences.getInstance();
@@ -111,6 +227,7 @@ class SystemCalendarHelper {
     required String datumIso,
     required String uhrzeit,
     required String person,
+    int? targetCalendarId,
   }) async {
     try {
       final parts = datumIso.split('-');
@@ -136,13 +253,18 @@ class SystemCalendarHelper {
         endMillis = localStart.add(const Duration(hours: 1)).millisecondsSinceEpoch;
       }
 
-      final rawRes = await _channel.invokeMethod('insertEvent', {
+      final Map<String, dynamic> args = {
         'title': '$titel ($person)',
         'description': '$_syncTag Geteilter Familientermin für $person',
         'beginMillis': beginMillis,
         'endMillis': endMillis,
         'allDay': isAllDay,
-      });
+      };
+      if (targetCalendarId != null && targetCalendarId > 0) {
+        args['calendarId'] = targetCalendarId;
+      }
+
+      final rawRes = await _channel.invokeMethod('insertEvent', args);
 
       if (rawRes is Map) {
         if (rawRes['error'] != null) {
@@ -155,9 +277,10 @@ class SystemCalendarHelper {
             final prefs = await SharedPreferences.getInstance();
             await prefs.setInt('cloud_to_gcal_$cloudId', eventId);
           }
+          return null;
         }
       }
-      return null;
+      return 'Termin konnte nicht im Android-Kalender angelegt werden.';
     } catch (e) {
       return e.toString();
     }
@@ -261,10 +384,14 @@ class _AppStartGateState extends State<AppStartGate> {
     await prefs.setString('familie_code', cleanCode);
     await prefs.setString('mein_name', cleanName);
 
-    final existingMembers = await FamilySettingsStore.loadMembers(cleanName);
+    final existingMembers = await FamilySettingsStore.loadMembers(
+      familieCode: cleanCode,
+      fallbackCreator: cleanName,
+    );
     if (!existingMembers.any((m) => m.name.toLowerCase() == cleanName.toLowerCase())) {
-      existingMembers.insert(0, FamilyMember(name: cleanName, colorValue: familyColorPalette[0]));
-      await FamilySettingsStore.saveMembers(existingMembers);
+      final colorIdx = existingMembers.length % familyColorPalette.length;
+      existingMembers.add(FamilyMember(name: cleanName, colorValue: familyColorPalette[colorIdx]));
+      await FamilySettingsStore.saveMembers(familieCode: cleanCode, members: existingMembers);
     }
 
     setState(() {
@@ -322,7 +449,7 @@ class _SetupScreenState extends State<SetupScreen> {
               const Text('Willkommen.', style: TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: Color(0xFF1E222B))),
               const SizedBox(height: 8),
               const Text(
-                'Gib euren gemeinsamen Familien-Code ein. Alle Geräte mit demselben Code synchronisieren Einkäufe und Termine live.',
+                'Gib euren gemeinsamen Familien-Code ein. Alle Geräte mit demselben Code synchronisieren Einkäufe, Termine und Familienmitglieder live.',
                 style: TextStyle(color: Colors.black54, fontSize: 14),
               ),
               const SizedBox(height: 24),
@@ -373,7 +500,6 @@ class _SetupScreenState extends State<SetupScreen> {
 
 // ==================== KI- & OFFLINE-PARSER FÜR SPRACHEINGABE ====================
 class VoiceCommandParser {
-  // Phonetische & Tippfehler-Korrektur für Familiennamen (z. B. "Hallo" -> "Hanno", "Elend" -> "Eleen")
   static String normalizeFamilyNamesInText(String input, List<FamilyMember> members) {
     if (members.isEmpty) return input;
     final words = input.split(RegExp(r'(\s+|(?=[,.!?])|(?<=[,.!?]))'));
@@ -401,7 +527,6 @@ class VoiceCommandParser {
           break;
         }
 
-        // Nur prüfen, wenn erster Buchstabe übereinstimmt oder klanglich nah ist
         if (cleanLower[0] == targetLower[0] && (cleanLower.length - targetLower.length).abs() <= 2) {
           final dist = _levenshtein(cleanLower, targetLower);
           final maxAllowed = targetLower.length <= 5 ? 2 : 3;
@@ -764,6 +889,8 @@ class _MainNavigationState extends State<MainNavigation> {
   bool _aiEnabled = false;
   String _geminiApiKey = '';
   bool _syncGoogleCalendar = false;
+  int? _targetCalendarId;
+  String? _targetCalendarName;
   List<FamilyMember> _familyMembers = [];
 
   String get _combinedTranscript {
@@ -863,25 +990,60 @@ class _MainNavigationState extends State<MainNavigation> {
 
   Future<void> _loadAllSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    final members = await FamilySettingsStore.loadMembers(widget.meinName);
+    final members = await FamilySettingsStore.loadMembers(
+      familieCode: widget.familieCode,
+      fallbackCreator: widget.meinName,
+    );
     final syncGCal = await FamilySettingsStore.loadGoogleCalSync();
+    final targetCalId = await FamilySettingsStore.loadTargetCalendarId();
+    final targetCalName = await FamilySettingsStore.loadTargetCalendarName();
     if (!mounted) return;
     setState(() {
       _aiEnabled = prefs.getBool('gemini_ai_enabled') ?? false;
       _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
       _familyMembers = members;
       _syncGoogleCalendar = syncGCal;
+      _targetCalendarId = targetCalId;
+      _targetCalendarName = targetCalName;
       _refreshTick++;
     });
   }
 
-  void _openSettingsDialog() {
+  Future<void> _openSettingsDialog() async {
+    // Vor dem Öffnen frische Familienmitglieder aus Supabase ziehen
+    final latestMembers = await FamilySettingsStore.loadMembers(
+      familieCode: widget.familieCode,
+      fallbackCreator: widget.meinName,
+    );
+    if (mounted) {
+      setState(() => _familyMembers = latestMembers);
+    }
+
+    // Schreibbare Kalender vom Gerät laden
+    final calResult = await SystemCalendarHelper.fetchWritableCalendars();
+    List<WritableCalendarInfo> availableCalendars = calResult.calendars;
+    String? calendarLoadError = calResult.error;
+
+    if (!mounted) return;
+
     final keyController = TextEditingController(text: _geminiApiKey);
     final newMemberController = TextEditingController();
     int selectedNewColor = familyColorPalette[_familyMembers.length % familyColorPalette.length];
 
     bool tempAiEnabled = _aiEnabled;
     bool tempSyncGCal = _syncGoogleCalendar;
+    int? tempTargetCalId = _targetCalendarId;
+    if (tempTargetCalId == null && availableCalendars.isNotEmpty) {
+      final preferred = availableCalendars.firstWhere(
+        (c) => c.isPrimary && c.accountType == 'com.google',
+        orElse: () => availableCalendars.firstWhere(
+          (c) => c.accountType == 'com.google',
+          orElse: () => availableCalendars.first,
+        ),
+      );
+      tempTargetCalId = preferred.id;
+    }
+
     bool obscureKey = true;
     final List<FamilyMember> tempMembers = List<FamilyMember>.from(_familyMembers);
 
@@ -905,14 +1067,14 @@ class _MainNavigationState extends State<MainNavigation> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // 1. FAMILIENMITGLIEDER & FARBEN
+                  // 1. FAMILIENMITGLIEDER & FARBEN (CLOUD-SYNCHRONISIERT)
                   const Text(
-                    'FAMILIENMITGLIEDER & FARBEN',
+                    'FAMILIENMITGLIEDER & FARBEN (GETEILT)',
                     style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Hilft der Spracherkennung bei Namen (z. B. Hanno, Eleen) und färbt Termine ein.',
+                    'Wird automatisch über euren Familien-Code synchronisiert und verbessert die Spracherkennung (z. B. Hanno, Eleen).',
                     style: TextStyle(fontSize: 11, color: Colors.black54),
                   ),
                   const SizedBox(height: 10),
@@ -1020,18 +1182,87 @@ class _MainNavigationState extends State<MainNavigation> {
                   ),
                   const Divider(height: 24),
 
-                  // 2. GOOGLE KALENDER SYNC
+                  // 2. GOOGLE KALENDER SYNC + UNTERKALENDER-AUSWAHL
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     activeColor: const Color(0xFFE56B55),
                     title: const Text('In Google Kalender eintragen', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
                     subtitle: const Text(
-                      'Überträgt neu erstellte Familientermine automatisch auch in deine Google Kalender App.',
+                      'Überträgt neu erstellte Familientermine in den gewählten Unterkalender.',
                       style: TextStyle(fontSize: 12),
                     ),
                     value: tempSyncGCal,
-                    onChanged: (val) => setDialogState(() => tempSyncGCal = val),
+                    onChanged: (val) async {
+                      setDialogState(() => tempSyncGCal = val);
+                      if (val && availableCalendars.isEmpty) {
+                        final res = await SystemCalendarHelper.fetchWritableCalendars();
+                        setDialogState(() {
+                          availableCalendars = res.calendars;
+                          calendarLoadError = res.error;
+                          if (availableCalendars.isNotEmpty && tempTargetCalId == null) {
+                            tempTargetCalId = availableCalendars.first.id;
+                          }
+                        });
+                      }
+                    },
                   ),
+                  if (tempSyncGCal) ...[
+                    const SizedBox(height: 6),
+                    if (availableCalendars.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<int>(
+                            isExpanded: true,
+                            value: availableCalendars.any((c) => c.id == tempTargetCalId)
+                                ? tempTargetCalId
+                                : availableCalendars.first.id,
+                            hint: const Text('Unterkalender wählen'),
+                            items: availableCalendars.map((cal) {
+                              return DropdownMenuItem<int>(
+                                value: cal.id,
+                                child: Text(
+                                  cal.displayLabel,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
+                              );
+                            }).toList(),
+                            onChanged: (val) {
+                              setDialogState(() => tempTargetCalId = val);
+                            },
+                          ),
+                        ),
+                      )
+                    else
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              calendarLoadError ?? 'Keine schreibbaren Kalender gefunden.',
+                              style: const TextStyle(fontSize: 11, color: Color(0xFFE56B55)),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              final res = await SystemCalendarHelper.fetchWritableCalendars();
+                              setDialogState(() {
+                                availableCalendars = res.calendars;
+                                calendarLoadError = res.error;
+                                if (availableCalendars.isNotEmpty && tempTargetCalId == null) {
+                                  tempTargetCalId = availableCalendars.first.id;
+                                }
+                              });
+                            },
+                            child: const Text('Neu laden', style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ),
+                  ],
                   const Divider(height: 20),
 
                   // 3. KI-SPRACHERKENNUNG
@@ -1094,8 +1325,23 @@ class _MainNavigationState extends State<MainNavigation> {
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('gemini_api_key', cleanKey);
                 await prefs.setBool('gemini_ai_enabled', finalAiEnabled);
-                await FamilySettingsStore.saveMembers(tempMembers);
+
+                final syncErr = await FamilySettingsStore.saveMembers(
+                  familieCode: widget.familieCode,
+                  members: tempMembers,
+                );
                 await FamilySettingsStore.saveGoogleCalSync(tempSyncGCal);
+
+                String? chosenCalName;
+                if (tempTargetCalId != null) {
+                  for (final c in availableCalendars) {
+                    if (c.id == tempTargetCalId) {
+                      chosenCalName = c.name;
+                      break;
+                    }
+                  }
+                }
+                await FamilySettingsStore.saveTargetCalendar(tempTargetCalId, chosenCalName);
 
                 if (mounted) {
                   setState(() {
@@ -1103,15 +1349,21 @@ class _MainNavigationState extends State<MainNavigation> {
                     _aiEnabled = finalAiEnabled;
                     _familyMembers = tempMembers;
                     _syncGoogleCalendar = tempSyncGCal;
+                    _targetCalendarId = tempTargetCalId;
+                    _targetCalendarName = chosenCalName;
                     _refreshTick++;
                   });
                 }
                 if (ctx.mounted) Navigator.pop(ctx);
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      backgroundColor: Color(0xFF1E222B),
-                      content: Text('Einstellungen gespeichert!'),
+                    SnackBar(
+                      backgroundColor: const Color(0xFF1E222B),
+                      content: Text(
+                        syncErr == null
+                            ? 'Einstellungen gespeichert & mit Familie synchronisiert!'
+                            : 'Lokal gespeichert (Cloud-Hinweis: $syncErr)',
+                      ),
                     ),
                   );
                 }
@@ -1225,7 +1477,6 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
-    // Vorab phonetische Namenskorrektur anwenden
     final correctedText = VoiceCommandParser.normalizeFamilyNamesInText(spokenText, _familyMembers);
 
     if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
@@ -1289,6 +1540,7 @@ class _MainNavigationState extends State<MainNavigation> {
                     datumIso: datum,
                     uhrzeit: uhrzeit,
                     person: person,
+                    targetCalendarId: _targetCalendarId,
                   );
                 }
 
@@ -1328,9 +1580,10 @@ class _MainNavigationState extends State<MainNavigation> {
             });
 
             if (mounted && summaryParts.isNotEmpty) {
+              final calLabel = _targetCalendarName ?? 'Google Kalender';
               final suffix = (_syncGoogleCalendar && gcalWarning == null && termine.isNotEmpty)
-                  ? ' (+ Google Kalender)'
-                  : (gcalWarning != null ? ' [Google Kal.: $gcalWarning]' : '');
+                  ? ' (+ $calLabel)'
+                  : (gcalWarning != null ? ' [Kalender-Fehler: $gcalWarning]' : '');
               ScaffoldMessenger.of(context).showSnackBar(
                 SnackBar(
                   backgroundColor: const Color(0xFF1E222B),
@@ -1359,7 +1612,6 @@ class _MainNavigationState extends State<MainNavigation> {
       }
     }
 
-    // Offline-Fallback (bereits mit phonetisch korrigierten Namen)
     final isTermin = VoiceCommandParser.isTerminCommand(correctedText, _selectedIndex);
 
     try {
@@ -1385,6 +1637,7 @@ class _MainNavigationState extends State<MainNavigation> {
             datumIso: parsed['datum'],
             uhrzeit: parsed['uhrzeit'],
             person: parsed['person'],
+            targetCalendarId: _targetCalendarId,
           );
         }
 
@@ -1393,7 +1646,10 @@ class _MainNavigationState extends State<MainNavigation> {
           _refreshTick++;
         });
         if (mounted) {
-          final suffix = (_syncGoogleCalendar && gcalWarning == null) ? ' (+ Google Kalender)' : '';
+          final calLabel = _targetCalendarName ?? 'Google Kalender';
+          final suffix = (_syncGoogleCalendar && gcalWarning == null)
+              ? ' (+ $calLabel)'
+              : (gcalWarning != null ? ' [Kalender-Fehler: $gcalWarning]' : '');
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               backgroundColor: const Color(0xFF1E222B),
@@ -1443,7 +1699,12 @@ class _MainNavigationState extends State<MainNavigation> {
         meinName: widget.meinName,
         aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
         syncGoogleCalendar: _syncGoogleCalendar,
+        targetCalendarId: _targetCalendarId,
+        targetCalendarName: _targetCalendarName,
         familyMembers: _familyMembers,
+        onMembersSynced: (updated) {
+          if (mounted) setState(() => _familyMembers = updated);
+        },
         onOpenSettings: _openSettingsDialog,
       ),
       EinkaufScreen(
@@ -1598,7 +1859,10 @@ class KalenderScreen extends StatefulWidget {
   final String meinName;
   final bool aiActive;
   final bool syncGoogleCalendar;
+  final int? targetCalendarId;
+  final String? targetCalendarName;
   final List<FamilyMember> familyMembers;
+  final ValueChanged<List<FamilyMember>> onMembersSynced;
   final VoidCallback onOpenSettings;
 
   const KalenderScreen({
@@ -1607,7 +1871,10 @@ class KalenderScreen extends StatefulWidget {
     required this.meinName,
     required this.aiActive,
     required this.syncGoogleCalendar,
+    required this.targetCalendarId,
+    required this.targetCalendarName,
     required this.familyMembers,
+    required this.onMembersSynced,
     required this.onOpenSettings,
   });
 
@@ -1626,6 +1893,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   List<Map<String, dynamic>> _rawPhoneEvents = [];
   List<Map<String, dynamic>> _rawCloudRows = [];
   Set<int> _exportedSystemIds = {};
+  late List<FamilyMember> _members;
 
   static const List<String> _monate = [
     'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
@@ -1639,20 +1907,33 @@ class _KalenderScreenState extends State<KalenderScreen> {
   @override
   void initState() {
     super.initState();
+    _members = widget.familyMembers;
     _refreshAll();
   }
 
   Future<void> _refreshAll() async {
     _exportedSystemIds = await SystemCalendarHelper.loadExportedSystemIds();
     await Future.wait([
+      _syncFamilyMembersFromCloud(),
       _loadPhoneCalendars(),
       _loadCloudTermine(),
     ]);
   }
 
+  Future<void> _syncFamilyMembersFromCloud() async {
+    final synced = await FamilySettingsStore.loadMembers(
+      familieCode: widget.familieCode,
+      fallbackCreator: widget.meinName,
+    );
+    if (mounted) {
+      setState(() => _members = synced);
+      widget.onMembersSynced(synced);
+    }
+  }
+
   Color _colorForPerson(String personName) {
     final lower = personName.trim().toLowerCase();
-    for (final m in widget.familyMembers) {
+    for (final m in _members) {
       if (m.name.trim().toLowerCase() == lower) {
         return m.color;
       }
@@ -1760,7 +2041,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
     }
 
     for (final ev in _rawPhoneEvents) {
-      // Selbst exportierte Cloud-Termine nicht doppelt in dieser App anzeigen
       final int? evId = (ev['eventId'] as num?)?.toInt() ?? (ev['id'] as num?)?.toInt();
       final String desc = (ev['description'] ?? '').toString();
       if ((evId != null && _exportedSystemIds.contains(evId)) || desc.contains('[Familienplaner]')) {
@@ -1818,8 +2098,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
     final titelController = TextEditingController();
     final zeitController = TextEditingController(text: '17:00');
     String selectedPerson = widget.meinName;
-    if (!widget.familyMembers.any((m) => m.name == selectedPerson) && widget.familyMembers.isNotEmpty) {
-      selectedPerson = widget.familyMembers.first.name;
+    if (!_members.any((m) => m.name == selectedPerson) && _members.isNotEmpty) {
+      selectedPerson = _members.first.name;
     }
 
     showDialog(
@@ -1834,14 +2114,14 @@ class _KalenderScreenState extends State<KalenderScreen> {
             children: [
               TextField(controller: titelController, decoration: const InputDecoration(hintText: 'Titel (z. B. Kinderarzt)')),
               TextField(controller: zeitController, decoration: const InputDecoration(hintText: 'Uhrzeit (z. B. 17:00)')),
-              if (widget.familyMembers.isNotEmpty) ...[
+              if (_members.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 const Text('Für wen?', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54)),
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
                   runSpacing: 6,
-                  children: widget.familyMembers.map((m) {
+                  children: _members.map((m) {
                     final active = selectedPerson == m.name;
                     return ChoiceChip(
                       avatar: CircleAvatar(backgroundColor: m.color, radius: 6),
@@ -1878,16 +2158,31 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       .select()
                       .maybeSingle();
 
+                  String? gcalErr;
                   if (widget.syncGoogleCalendar) {
-                    await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                    gcalErr = await SystemCalendarHelper.exportTerminToGoogleCalendar(
                       cloudId: inserted?['id'],
                       titel: titel,
                       datumIso: datumIso,
                       uhrzeit: uhrzeit,
                       person: selectedPerson,
+                      targetCalendarId: widget.targetCalendarId,
                     );
                   }
                   await _refreshAll();
+                  if (mounted && widget.syncGoogleCalendar) {
+                    final calLabel = widget.targetCalendarName ?? 'Google Kalender';
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: gcalErr == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
+                        content: Text(
+                          gcalErr == null
+                              ? 'Termin gespeichert & in „$calLabel“ eingetragen!'
+                              : 'Kalender-Export fehlgeschlagen: $gcalErr',
+                        ),
+                      ),
+                    );
+                  }
                 }
               },
               child: const Text('Für alle speichern', style: TextStyle(color: Colors.black87)),
