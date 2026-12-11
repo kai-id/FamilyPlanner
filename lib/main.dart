@@ -315,7 +315,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
         });
       }
     } catch (_) {
-      // Stiller Fallback, falls offline
+      // Stiller Fallback
     }
   }
 
@@ -633,7 +633,6 @@ class _KalenderScreenState extends State<KalenderScreen> {
   }
 }
 
-// ==================== EINKAUF SCREEN (DIREKTE HTTP-ABFRAGE OHNE ENDLOS-WEBSOCKET) ====================
 class EinkaufScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -808,8 +807,7 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
                                   SizedBox(height: 120),
                                   Center(
                                     child: Text(
-                                      'Noch keine Artikel auf der Liste.
-Füge unten den ersten Artikel hinzu!',
+                                      'Noch keine Artikel auf der Liste.\nFüge unten den ersten Artikel hinzu!',
                                       textAlign: TextAlign.center,
                                       style: TextStyle(color: Colors.black45),
                                     ),
