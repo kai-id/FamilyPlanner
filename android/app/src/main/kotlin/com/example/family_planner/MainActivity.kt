@@ -23,17 +23,27 @@ class MainActivity : FlutterActivity() {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var speechChannel: MethodChannel? = null
+    private var currentSpeechLocale: String = "de-DE"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         // ==================== 1. NATIVER KALENDER-KANAL ====================
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, calendarChannelName).setMethodCallHandler { call, result ->
+            val isEn = (call.argument<String>("lang") ?: "de") == "en"
+
             when (call.method) {
                 "getCalendars" -> {
                     if (!hasCalendarPermissions()) {
                         requestCalendarPermissions(101)
-                        result.success(mapOf("error" to "Kalender-Berechtigung angefragt – bitte erlauben und erneut tippen."))
+                        result.success(
+                            mapOf(
+                                "error" to if (isEn)
+                                    "Calendar permission requested – please allow and tap again."
+                                else
+                                    "Kalender-Berechtigung angefragt – bitte erlauben und erneut tippen."
+                            )
+                        )
                         return@setMethodCallHandler
                     }
                     try {
@@ -59,7 +69,7 @@ class MainActivity : FlutterActivity() {
                                 list.add(
                                     mapOf(
                                         "id" to c.getLong(0),
-                                        "name" to (c.getString(1) ?: "Kalender"),
+                                        "name" to (c.getString(1) ?: if (isEn) "Calendar" else "Kalender"),
                                         "accountName" to (c.getString(2) ?: ""),
                                         "accountType" to (c.getString(3) ?: ""),
                                         "isPrimary" to (c.getInt(4) == 1)
@@ -69,14 +79,21 @@ class MainActivity : FlutterActivity() {
                         }
                         result.success(mapOf("calendars" to list))
                     } catch (e: Exception) {
-                        result.success(mapOf("error" to (e.message ?: "Fehler beim Laden der Kalender")))
+                        result.success(mapOf("error" to (e.message ?: if (isEn) "Error loading calendars" else "Fehler beim Laden der Kalender")))
                     }
                 }
 
                 "getEvents" -> {
                     if (!hasCalendarPermissions()) {
                         requestCalendarPermissions(100)
-                        result.success(mapOf("error" to "Kalender-Berechtigung angefragt – bitte erlauben."))
+                        result.success(
+                            mapOf(
+                                "error" to if (isEn)
+                                    "Calendar permission requested – please allow."
+                                else
+                                    "Kalender-Berechtigung angefragt – bitte erlauben."
+                            )
+                        )
                         return@setMethodCallHandler
                     }
                     try {
@@ -122,11 +139,11 @@ class MainActivity : FlutterActivity() {
                                 eventsList.add(
                                     mapOf(
                                         "eventId" to cursor.getLong(0),
-                                        "title" to (cursor.getString(1) ?: "Ohne Titel"),
+                                        "title" to (cursor.getString(1) ?: if (isEn) "Untitled" else "Ohne Titel"),
                                         "begin" to cursor.getLong(2),
                                         "end" to cursor.getLong(3),
                                         "allDay" to (cursor.getInt(4) == 1),
-                                        "calendarName" to (cursor.getString(5) ?: "Kalender"),
+                                        "calendarName" to (cursor.getString(5) ?: if (isEn) "Calendar" else "Kalender"),
                                         "description" to (cursor.getString(6) ?: "")
                                     )
                                 )
@@ -140,18 +157,25 @@ class MainActivity : FlutterActivity() {
                             )
                         )
                     } catch (e: Exception) {
-                        result.success(mapOf("error" to (e.message ?: "Fehler beim Lesen der Termine")))
+                        result.success(mapOf("error" to (e.message ?: if (isEn) "Error reading events" else "Fehler beim Lesen der Termine")))
                     }
                 }
 
                 "insertEvent" -> {
                     if (!hasCalendarPermissions()) {
                         requestCalendarPermissions(102)
-                        result.success(mapOf("error" to "WRITE_CALENDAR Berechtigung angefragt – bitte erlauben."))
+                        result.success(
+                            mapOf(
+                                "error" to if (isEn)
+                                    "WRITE_CALENDAR permission requested – please allow."
+                                else
+                                    "WRITE_CALENDAR Berechtigung angefragt – bitte erlauben."
+                            )
+                        )
                         return@setMethodCallHandler
                     }
                     try {
-                        val title = call.argument<String>("title") ?: "Familientermin"
+                        val title = call.argument<String>("title") ?: if (isEn) "Family Event" else "Familientermin"
                         val description = call.argument<String>("description") ?: ""
                         val beginMillis = call.argument<Number>("beginMillis")?.toLong() ?: System.currentTimeMillis()
                         val endMillis = call.argument<Number>("endMillis")?.toLong() ?: (beginMillis + 3600_000L)
@@ -183,7 +207,14 @@ class MainActivity : FlutterActivity() {
                         }
 
                         if (calendarId <= 0L) {
-                            result.success(mapOf("error" to "Kein schreibbarer Unterkalender gefunden."))
+                            result.success(
+                                mapOf(
+                                    "error" to if (isEn)
+                                        "No writable calendar found."
+                                    else
+                                        "Kein schreibbarer Unterkalender gefunden."
+                                )
+                            )
                             return@setMethodCallHandler
                         }
 
@@ -205,10 +236,17 @@ class MainActivity : FlutterActivity() {
                         if (eventId != null && eventId > 0) {
                             result.success(mapOf("eventId" to eventId))
                         } else {
-                            result.success(mapOf("error" to "Android hat den Termin nicht gespeichert (eventId leer)."))
+                            result.success(
+                                mapOf(
+                                    "error" to if (isEn)
+                                        "Android did not save the event."
+                                    else
+                                        "Android hat den Termin nicht gespeichert (eventId leer)."
+                                )
+                            )
                         }
                     } catch (e: Exception) {
-                        result.success(mapOf("error" to (e.message ?: "Unbekannter Fehler beim Einfügen")))
+                        result.success(mapOf("error" to (e.message ?: if (isEn) "Unknown insert error" else "Unbekannter Fehler beim Einfügen")))
                     }
                 }
 
@@ -235,17 +273,21 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // ==================== 2. NATIVER SPRACHERKENNUNGS-KANAL ====================
+        // ==================== 2. NATIVER SPRACHERKENNUNGS-KANAL (DE + EN) ====================
         speechChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, speechChannelName)
         speechChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "startListening" -> {
+                    val requestedLocale = call.argument<String>("locale")
+                    if (!requestedLocale.isNullOrBlank()) {
+                        currentSpeechLocale = requestedLocale
+                    }
                     if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 200)
                         result.success(mapOf("status" to "permission_requested"))
                         return@setMethodCallHandler
                     }
-                    startNativeSpeech()
+                    startNativeSpeech(currentSpeechLocale)
                     result.success(mapOf("status" to "started"))
                 }
 
@@ -273,12 +315,17 @@ class MainActivity : FlutterActivity() {
         )
     }
 
-    private fun startNativeSpeech() {
+    private fun startNativeSpeech(localeTag: String) {
+        val isEn = localeTag.startsWith("en", ignoreCase = true)
         runOnUiThread {
             try {
                 speechRecognizer?.destroy()
                 if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                    speechChannel?.invokeMethod("onSpeechError", "Spracherkennung auf diesem Gerät nicht verfügbar.")
+                    speechChannel?.invokeMethod(
+                        "onSpeechError",
+                        if (isEn) "Speech recognition is not available on this device."
+                        else "Spracherkennung auf diesem Gerät nicht verfügbar."
+                    )
                     return@runOnUiThread
                 }
 
@@ -297,12 +344,22 @@ class MainActivity : FlutterActivity() {
                         }
 
                         override fun onError(error: Int) {
-                            val msg = when (error) {
-                                SpeechRecognizer.ERROR_NO_MATCH -> "Nichts verstanden – bitte nochmal versuchen."
-                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Keine Sprache erkannt."
-                                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mikrofon-Berechtigung fehlt."
-                                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Netzwerkfehler bei Spracherkennung."
-                                else -> "Sprachfehler (Code $error)"
+                            val msg = if (isEn) {
+                                when (error) {
+                                    SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that – please try again."
+                                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+                                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission missing."
+                                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during speech recognition."
+                                    else -> "Speech error (code $error)"
+                                }
+                            } else {
+                                when (error) {
+                                    SpeechRecognizer.ERROR_NO_MATCH -> "Nichts verstanden – bitte nochmal versuchen."
+                                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Keine Sprache erkannt."
+                                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mikrofon-Berechtigung fehlt."
+                                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Netzwerkfehler bei Spracherkennung."
+                                    else -> "Sprachfehler (Code $error)"
+                                }
                             }
                             speechChannel?.invokeMethod("onSpeechError", msg)
                         }
@@ -327,12 +384,16 @@ class MainActivity : FlutterActivity() {
 
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, "de-DE")
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 }
                 speechRecognizer?.startListening(intent)
             } catch (e: Exception) {
-                speechChannel?.invokeMethod("onSpeechError", e.message ?: "Fehler beim Starten des Mikrofons")
+                speechChannel?.invokeMethod(
+                    "onSpeechError",
+                    e.message ?: if (isEn) "Error starting microphone" else "Fehler beim Starten des Mikrofons"
+                )
             }
         }
     }
