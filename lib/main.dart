@@ -3926,9 +3926,14 @@ class _KalenderScreenState extends State<KalenderScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    _s.t('Kalender.', 'Calendar.'),
-                    style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                  Text.rich(
+                    TextSpan(
+                      text: _s.t('Kalender', 'Calendar'),
+                      style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                      children: const [
+                        TextSpan(text: '.', style: TextStyle(color: Color(0xFFE56B55))),
+                      ],
+                    ),
                   ),
                   Row(
                     children: [
@@ -4159,9 +4164,14 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                _s.t('Einkauf.', 'Shopping.'),
-                style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+              Text.rich(
+                TextSpan(
+                  text: _s.t('Einkauf', 'Shopping'),
+                  style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                  children: const [
+                    TextSpan(text: '.', style: TextStyle(color: Color(0xFF2E8B57))),
+                  ],
+                ),
               ),
               Row(
                 children: [
@@ -4679,9 +4689,14 @@ class _NotizenScreenState extends State<NotizenScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text(
-                    _s.t('Notizen.', 'Notes.'),
-                    style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                  Text.rich(
+                    TextSpan(
+                      text: _s.t('Notizen', 'Notes'),
+                      style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                      children: const [
+                        TextSpan(text: '.', style: TextStyle(color: Color(0xFFF3D078))),
+                      ],
+                    ),
                   ),
                   Row(
                     children: [
@@ -4751,12 +4766,8 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                   Center(
                                     child: Text(
                                       _s.t(
-                                        'Noch keine Notizen vorhanden.
-Tippe unten rechts auf +, um z. B. „Familienfilme“,
-„Urlaubsideen“ oder „Bastelideen“ anzulegen!',
-                                        'No notes yet.
-Tap + below to add ideas like "Family Movies",
-"Vacation Ideas", or "Craft Ideas"!',
+                                        'Noch keine Notizen vorhanden.\nTippe unten rechts auf +, um z. B. „Familienfilme“,\n„Urlaubsideen“ oder „Bastelideen“ anzulegen!',
+                                        'No notes yet.\nTap + below to add ideas like "Family Movies",\n"Vacation Ideas", or "Craft Ideas"!',
                                       ),
                                       textAlign: TextAlign.center,
                                       style: const TextStyle(color: Colors.black45, height: 1.4),
