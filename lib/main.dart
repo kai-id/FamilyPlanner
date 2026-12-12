@@ -290,18 +290,26 @@ class FamilyTasksStore {
   static String _cacheKey(String familieCode) => 'family_tasks_cache_v1_$familieCode';
   static String _doneKey(String familieCode) => 'family_tasks_done_v1_$familieCode';
 
+  static String buildFallbackKey(Map<String, dynamic> item) {
+    final rawId = item['id'];
+    if (rawId != null && rawId.toString().isNotEmpty && rawId.toString() != 'null') {
+      return rawId.toString();
+    }
+    return 'fb_${item['datum']}_${item['uhrzeit']}_${item['titel']}';
+  }
+
   static Future<Set<String>> _loadLocalDoneIds(String familieCode) async {
     final prefs = await SharedPreferences.getInstance();
     return (prefs.getStringList(_doneKey(familieCode)) ?? []).toSet();
   }
 
-  static Future<void> _setLocalDone(String familieCode, String id, bool done) async {
+  static Future<void> _setLocalDone(String familieCode, String idKey, bool done) async {
     final prefs = await SharedPreferences.getInstance();
     final set = (prefs.getStringList(_doneKey(familieCode)) ?? []).toSet();
     if (done) {
-      set.add(id);
+      set.add(idKey);
     } else {
-      set.remove(id);
+      set.remove(idKey);
     }
     await prefs.setStringList(_doneKey(familieCode), set.toList());
   }
@@ -342,11 +350,14 @@ class FamilyTasksStore {
     }
 
     for (final item in combined) {
-      final idStr = '${item['id']}';
-      if (item['erledigt'] == null) {
-        item['erledigt'] = doneIds.contains(idStr);
-      } else if (doneIds.contains(idStr)) {
+      final key = buildFallbackKey(item);
+      if (item['id'] == null || item['id'].toString() == 'null') {
+        item['id'] = key;
+      }
+      if (doneIds.contains(key)) {
         item['erledigt'] = true;
+      } else {
+        item['erledigt'] = item['erledigt'] == true;
       }
     }
     return combined;
@@ -375,7 +386,7 @@ class FamilyTasksStore {
           .insert(payload)
           .select()
           .maybeSingle();
-      return inserted?['id'];
+      return inserted?['id'] ?? buildFallbackKey(payload);
     } catch (_) {
       final raw = prefs.getString(_cacheKey(familieCode));
       List<Map<String, dynamic>> list = [];
@@ -403,7 +414,7 @@ class FamilyTasksStore {
     await _setLocalDone(familieCode, idStr, erledigt);
     final prefs = await SharedPreferences.getInstance();
 
-    if (!idStr.startsWith('task_')) {
+    if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
       try {
         await Supabase.instance.client
             .from('familien_aufgaben')
@@ -419,7 +430,7 @@ class FamilyTasksStore {
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
         for (final item in list) {
-          if ('${item['id']}' == idStr) {
+          if (buildFallbackKey(item) == idStr || '${item['id']}' == idStr) {
             item['erledigt'] = erledigt;
           }
         }
@@ -434,7 +445,8 @@ class FamilyTasksStore {
   }) async {
     final idStr = '$id';
     final prefs = await SharedPreferences.getInstance();
-    if (!idStr.startsWith('task_')) {
+    await _setLocalDone(familieCode, idStr, false);
+    if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
       try {
         await Supabase.instance.client.from('familien_aufgaben').delete().eq('id', id);
       } catch (_) {}
@@ -445,7 +457,7 @@ class FamilyTasksStore {
         final list = (jsonDecode(raw) as List<dynamic>)
             .map((e) => Map<String, dynamic>.from(e as Map))
             .toList();
-        list.removeWhere((item) => '${item['id']}' == idStr);
+        list.removeWhere((item) => buildFallbackKey(item) == idStr || '${item['id']}' == idStr);
         await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
       } catch (_) {}
     }
@@ -612,6 +624,119 @@ class SystemCalendarHelper {
         await prefs.remove('cloud_to_gcal_$cloudId');
       }
     } catch (_) {}
+  }
+}
+
+
+// ==================== LOKALE PUSH-BENACHRICHTIGUNGEN & SYSTEM-WECKER ====================
+class ReminderNotificationHelper {
+  static const _channel = MethodChannel('family_planner/native_reminders');
+
+  static DateTime? _parseTriggerTime(String datumIso, String uhrzeit, {int offsetMinutes = 0}) {
+    final parts = datumIso.split('-');
+    if (parts.length != 3) return null;
+    final y = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    final d = int.tryParse(parts[2]);
+    if (y == null || m == null || d == null) return null;
+
+    int hh = 8;
+    int mm = 0;
+    if (uhrzeit.contains(':')) {
+      final tParts = uhrzeit.split(':');
+      hh = int.tryParse(tParts[0].trim()) ?? 8;
+      mm = int.tryParse(tParts[1].trim()) ?? 0;
+    }
+    return DateTime(y, m, d, hh, mm).subtract(Duration(minutes: offsetMinutes));
+  }
+
+  static Future<String?> scheduleReminderNotification({
+    required dynamic taskId,
+    required String titel,
+    required String datumIso,
+    required String uhrzeit,
+    required String person,
+    int offsetMinutes = 0,
+    bool isEn = false,
+  }) async {
+    final triggerTime = _parseTriggerTime(datumIso, uhrzeit, offsetMinutes: offsetMinutes);
+    if (triggerTime == null) return isEn ? 'Invalid date/time' : 'Ungültiges Datum/Uhrzeit';
+    if (triggerTime.isBefore(DateTime.now())) {
+      return null; // Vergangene Zeitpunkte nicht planen
+    }
+
+    final int notifId = taskId.hashCode.abs() % 2147483000;
+    try {
+      final res = await _channel.invokeMethod('scheduleNotification', {
+        'id': notifId,
+        'title': isEn ? 'Reminder ($person)' : 'Erinnerung ($person)',
+        'body': '$titel • $uhrzeit',
+        'triggerMillis': triggerTime.millisecondsSinceEpoch,
+        'lang': isEn ? 'en' : 'de',
+      });
+      if (res is Map && res['error'] != null) {
+        return res['error'].toString();
+      }
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  static Future<void> cancelReminderNotification(dynamic taskId) async {
+    if (taskId == null) return;
+    final int notifId = taskId.hashCode.abs() % 2147483000;
+    try {
+      await _channel.invokeMethod('cancelNotification', {'id': notifId});
+    } catch (_) {}
+  }
+
+  static Future<String?> setSystemAlarm({
+    required String titel,
+    required String datumIso,
+    required String uhrzeit,
+    required String person,
+    bool isEn = false,
+  }) async {
+    int hh = 8;
+    int mm = 0;
+    if (uhrzeit.contains(':')) {
+      final tParts = uhrzeit.split(':');
+      hh = int.tryParse(tParts[0].trim()) ?? 8;
+      mm = int.tryParse(tParts[1].trim()) ?? 0;
+    }
+
+    int? weekday;
+    final parts = datumIso.split('-');
+    if (parts.length == 3) {
+      final y = int.tryParse(parts[0]);
+      final m = int.tryParse(parts[1]);
+      final d = int.tryParse(parts[2]);
+      if (y != null && m != null && d != null) {
+        final targetDate = DateTime(y, m, d);
+        final today = DateTime.now();
+        final todayOnly = DateTime(today.year, today.month, today.day);
+        if (targetDate.isAfter(todayOnly)) {
+          weekday = targetDate.weekday; // 1 = Mo ... 7 = So
+        }
+      }
+    }
+
+    try {
+      final res = await _channel.invokeMethod('setSystemAlarm', {
+        'hour': hh,
+        'minute': mm,
+        'message': '$titel ($person)',
+        'weekday': weekday,
+        'lang': isEn ? 'en' : 'de',
+      });
+      if (res is Map && res['error'] != null) {
+        return res['error'].toString();
+      }
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
   }
 }
 
@@ -2459,6 +2584,15 @@ class _MainNavigationState extends State<MainNavigation> {
                   person: person,
                 );
 
+                await ReminderNotificationHelper.scheduleReminderNotification(
+                  taskId: taskId,
+                  titel: titel,
+                  datumIso: datum,
+                  uhrzeit: uhrzeit,
+                  person: person,
+                  isEn: _isEn,
+                );
+
                 if (_syncGoogleCalendar) {
                   gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
                     cloudId: taskId,
@@ -2581,6 +2715,15 @@ class _MainNavigationState extends State<MainNavigation> {
           datumIso: parsed['datum'],
           uhrzeit: parsed['uhrzeit'],
           person: parsed['person'],
+        );
+
+        await ReminderNotificationHelper.scheduleReminderNotification(
+          taskId: taskId,
+          titel: parsed['titel'],
+          datumIso: parsed['datum'],
+          uhrzeit: parsed['uhrzeit'],
+          person: parsed['person'],
+          isEn: _isEn,
         );
 
         String? gcalWarning;
@@ -3234,6 +3377,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
     final titelController = TextEditingController();
     final zeitController = TextEditingController(text: '17:00');
     bool isTaskMode = false;
+    bool enablePushNotification = true;
+    bool enableSystemAlarm = false;
     String selectedPerson = widget.meinName;
     if (!_members.any((m) => m.name == selectedPerson) && _members.isNotEmpty) {
       selectedPerson = _members.first.name;
@@ -3331,6 +3476,53 @@ class _KalenderScreenState extends State<KalenderScreen> {
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
                   ),
                 ),
+                if (isTaskMode) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      children: [
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          activeColor: const Color(0xFFE56B55),
+                          secondary: const Icon(Icons.notifications_active_outlined, size: 20, color: Color(0xFFE56B55)),
+                          title: Text(
+                            _s.t('Push-Benachrichtigung', 'Push notification'),
+                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            _s.t('Erinnert dich pünktlich zur Uhrzeit', 'Notifies you on time'),
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          value: enablePushNotification,
+                          onChanged: (v) => setDialogState(() => enablePushNotification = v),
+                        ),
+                        const Divider(height: 1),
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          activeColor: const Color(0xFFE56B55),
+                          secondary: const Icon(Icons.alarm_rounded, size: 20, color: Color(0xFF1E222B)),
+                          title: Text(
+                            _s.t('System-Wecker aktivieren', 'Set system alarm'),
+                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            _s.t('Stellt zusätzlich einen Wecker in der Uhr-App', 'Also sets an alarm in the Clock app'),
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          value: enableSystemAlarm,
+                          onChanged: (v) => setDialogState(() => enableSystemAlarm = v),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (_members.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   Text(
@@ -3370,6 +3562,9 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       : zeitController.text.trim();
 
                   dynamic createdId;
+                  String? notifErr;
+                  String? alarmErr;
+
                   if (isTaskMode) {
                     createdId = await FamilyTasksStore.addTask(
                       familieCode: widget.familieCode,
@@ -3378,6 +3573,26 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       uhrzeit: uhrzeit,
                       person: selectedPerson,
                     );
+
+                    if (enablePushNotification) {
+                      notifErr = await ReminderNotificationHelper.scheduleReminderNotification(
+                        taskId: createdId,
+                        titel: titel,
+                        datumIso: datumIso,
+                        uhrzeit: uhrzeit,
+                        person: selectedPerson,
+                        isEn: _isEn,
+                      );
+                    }
+                    if (enableSystemAlarm) {
+                      alarmErr = await ReminderNotificationHelper.setSystemAlarm(
+                        titel: titel,
+                        datumIso: datumIso,
+                        uhrzeit: uhrzeit,
+                        person: selectedPerson,
+                        isEn: _isEn,
+                      );
+                    }
                   } else {
                     final inserted = await _supabase
                         .from('familien_termine')
@@ -3407,18 +3622,33 @@ class _KalenderScreenState extends State<KalenderScreen> {
                     );
                   }
                   await _refreshAll();
-                  if (mounted && widget.syncGoogleCalendar) {
-                    final calLabel = widget.targetCalendarName ?? 'Google Calendar';
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        backgroundColor: gcalErr == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
-                        content: Text(
-                          gcalErr == null
-                              ? _s.t('Gespeichert & in „$calLabel“ eingetragen!', 'Saved & added to "$calLabel"!')
-                              : _s.t('Kalender-Export fehlgeschlagen: $gcalErr', 'Calendar export failed: $gcalErr'),
+                  if (mounted) {
+                    final List<String> notes = [];
+                    if (isTaskMode && enablePushNotification && notifErr == null) {
+                      notes.add(_s.t('Push aktiv', 'Push active'));
+                    }
+                    if (isTaskMode && enableSystemAlarm && alarmErr == null) {
+                      notes.add(_s.t('Wecker gestellt', 'Alarm set'));
+                    }
+                    if (widget.syncGoogleCalendar && gcalErr == null) {
+                      notes.add(widget.targetCalendarName ?? 'Google Calendar');
+                    }
+                    final firstErr = notifErr ?? alarmErr ?? gcalErr;
+                    if (firstErr != null) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          backgroundColor: const Color(0xFFE56B55),
+                          content: Text('${_s.t('Hinweis', 'Note')}: $firstErr'),
                         ),
-                      ),
-                    );
+                      );
+                    } else if (notes.isNotEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          backgroundColor: const Color(0xFF1E222B),
+                          content: Text('${_s.t('Gespeichert', 'Saved')} (${notes.join(' • ')})'),
+                        ),
+                      );
+                    }
                   }
                 }
               },
@@ -3428,6 +3658,31 @@ class _KalenderScreenState extends State<KalenderScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _toggleTaskItem(Map<String, dynamic> item) async {
+    HapticFeedback.selectionClick();
+    final bool nextDone = !(item['erledigt'] == true);
+    final dynamic taskId = item['id'];
+
+    setState(() {
+      item['erledigt'] = nextDone;
+      for (final row in _rawTaskRows) {
+        if ('${row['id']}' == '$taskId' || FamilyTasksStore.buildFallbackKey(row) == '$taskId') {
+          row['erledigt'] = nextDone;
+        }
+      }
+    });
+
+    await FamilyTasksStore.toggleTask(
+      familieCode: widget.familieCode,
+      id: taskId,
+      erledigt: nextDone,
+    );
+
+    if (nextDone) {
+      await ReminderNotificationHelper.cancelReminderNotification(taskId);
+    }
   }
 
   Widget _buildEventCard(Map<String, dynamic> item) {
@@ -3447,39 +3702,40 @@ class _KalenderScreenState extends State<KalenderScreen> {
         children: [
           if (isTask)
             GestureDetector(
-              onTap: () async {
-                final nextDone = !isDone;
-                setState(() => item['erledigt'] = nextDone);
-                await FamilyTasksStore.toggleTask(
-                  familieCode: widget.familieCode,
-                  id: item['id'],
-                  erledigt: nextDone,
-                );
-              },
-              child: Icon(
-                isDone ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
-                size: 21,
-                color: isDone ? Colors.black38 : accentColor,
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _toggleTaskItem(item),
+              child: Padding(
+                padding: const EdgeInsets.only(right: 10, top: 4, bottom: 4),
+                child: Icon(
+                  isDone ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                  size: 24,
+                  color: isDone ? Colors.black38 : accentColor,
+                ),
               ),
             )
-          else
+          else ...[
             Container(width: 9, height: 9, decoration: BoxDecoration(color: accentColor, shape: BoxShape.circle)),
-          const SizedBox(width: 12),
+            const SizedBox(width: 12),
+          ],
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  item['titel'],
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                    decoration: isDone ? TextDecoration.lineThrough : null,
-                    color: isDone ? Colors.black38 : Colors.black87,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: isTask ? () => _toggleTaskItem(item) : null,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    item['titel'],
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 15,
+                      decoration: isDone ? TextDecoration.lineThrough : null,
+                      color: isDone ? Colors.black38 : Colors.black87,
+                    ),
                   ),
-                ),
-                Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
-              ],
+                  Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
+                ],
+              ),
             ),
           ),
           if (item['isCloud'] == true)
@@ -3489,6 +3745,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                 final id = item['id'];
                 if (isTask) {
                   await FamilyTasksStore.deleteTask(familieCode: widget.familieCode, id: id);
+                  await ReminderNotificationHelper.cancelReminderNotification(id);
                 } else {
                   await _supabase.from('familien_termine').delete().eq('id', id);
                 }
