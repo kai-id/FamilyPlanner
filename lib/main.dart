@@ -1333,31 +1333,77 @@ class VoiceCommandParser {
     required int activeTabIndex,
     required List<FamilyMember> familyMembers,
     required String defaultPerson,
+    required List<Map<String, dynamic>> existingNotes,
     required bool isEn,
   }) async {
     final now = DateTime.now();
     const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-    final todayStr = '${weekdays[now.weekday - 1]}, ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final todayStr =
+        '${weekdays[now.weekday - 1]}, ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     final tabHint = activeTabIndex == 0 ? 'Calendar' : (activeTabIndex == 1 ? 'Shopping' : 'Notes');
     final memberNames = familyMembers.map((m) => m.name).join(', ');
     final allDayStr = isEn ? 'All day' : 'Ganztägig';
 
+    final existingNotesSummary = existingNotes.isEmpty
+        ? '[]'
+        : jsonEncode(existingNotes.map((n) {
+            final rawInhalt = (n['inhalt'] ?? '').toString();
+            final isList = rawInhalt.startsWith('[LIST]');
+            final preview = isList
+                ? rawInhalt.replaceFirst('[LIST]', '').split('\n').take(4).join(', ')
+                : rawInhalt.split('\n').take(2).join(' ');
+            return {
+              'id': '${n['id']}',
+              'titel': (n['titel'] ?? '').toString(),
+              'typ': isList ? 'liste' : 'freitext',
+              'vorschau': preview.length > 90 ? '${preview.substring(0, 90)}...' : preview,
+            };
+          }).toList());
+
     final prompt = '''
-Today: $todayStr | Active Tab: $tabHint | Speaker: $defaultPerson | App Language: ${isEn ? 'English' : 'German'}
-Family members: [$memberNames]
+You are a smart, careful family assistant. Think step-by-step before producing the structured JSON so dates, times, names, shopping quantities, and existing notes are matched accurately.
+
+Context:
+- Today: $todayStr
+- Active Tab: $tabHint
+- Speaker: $defaultPerson
+- App Language: ${isEn ? 'English' : 'German'}
+- Family members: [$memberNames]
+- Existing family notes: $existingNotesSummary
+
 Speech transcript: "$rawText"
 
-IMPORTANT for name correction:
-Speech recognition often mishears family member names. Always map similar-sounding names in context to [$memberNames] and assign "person" to the matching member (fallback: "$defaultPerson").
-
-Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shopping items ("einkauefe"), and family notes/ideas ("notizen"), removing filler words (like "Erinnere mich ... daran", "Remind me to").
-- Events ("termine"): appointments with others, outings, birthdays, sports. "datum" as YYYY-MM-DD, "uhrzeit" as HH:MM (24h) or "$allDayStr", "person" from [$memberNames].
-- Tasks / Reminders ("aufgaben"): reminders or to-dos on a specific day/time (e.g. "Erinnere mich morgen früh um 8 daran die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow's YYYY-MM-DD, uhrzeit: "08:00", person: "$defaultPerson").
-- Shopping ("einkauefe"): split items individually, keep quantities/types. "kategorie" must be one of: "Supermarkt", "Drogerie", "Bäcker".
-- Notes ("notizen"): ideas, movie lists, vacation ideas, craft ideas or general notes without a date.
+RULES & REASONING STEPS:
+1. **Family Name Correction**: Speech-to-text often misspells family names. Always map similar-sounding names to [$memberNames] (fallback: "$defaultPerson").
+2. **Calendar Events ("termine")**:
+   - Appointments, outings, doctor visits, birthdays, sports, school events.
+   - Resolve relative dates ("morgen", "übermorgen", "nächsten Freitag", "am 15.", "in zwei Wochen") accurately relative to Today ($todayStr) as YYYY-MM-DD.
+   - "uhrzeit": 24h HH:MM (e.g. "halb 4 nachmittags" -> "15:30", "8 Uhr früh" -> "08:00") or "$allDayStr" if no time is mentioned.
+   - Clean concise title without filler words.
+3. **Calendar Tasks / Reminders ("aufgaben")**:
+   - Personal or family reminders / to-dos tied to a day/time (e.g. "Erinnere mich morgen früh um 8 daran, die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow YYYY-MM-DD, uhrzeit: "08:00").
+4. **Shopping List ("einkauefe")**:
+   - Split distinct products into separate array entries! Never lump two products into one item.
+   - Keep quantities, units, and attributes attached to their product (e.g. "2 Liter Hafermilch und 500g Bio-Hackfleisch und Toast" -> 3 items: "2 Liter Hafermilch", "500g Bio-Hackfleisch", "Toast").
+   - "kategorie": choose the most fitting store: "Supermarkt", "Drogerie" (e.g. shampoo, toothpaste, diapers, detergent, tissues), or "Bäcker" (bread, rolls, cake, croissants).
+5. **Notes ("notizen") — CRITICAL: Check Existing Notes First!**:
+   - Look at `Existing family notes` above ($existingNotesSummary).
+   - If the user wants to add something to an existing note — whether explicitly ("Füge bei Familienfilme hinzu...", "Schreib auf die Urlaubsliste...", "Unter Packliste noch Sonnencreme") OR semantically (e.g. user says "Neuer Film für unsere Filmliste: Alles steht Kopf 2" and a note titled "Familienfilme" exists) — set:
+     - `"action": "append"`
+     - `"target_note_id"`: the exact `"id"` from `Existing family notes`
+     - `"titel"`: the existing note's title
+     - `"is_list"`: true if the existing note has `"typ": "liste"` OR the user dictates multiple bullet points; false otherwise
+     - `"inhalt"`: ONLY the new text or new bullet items to append (separated by `\n` if multiple items, without leading bullet symbols).
+   - If no existing note matches and the user wants a new note/idea:
+     - `"action": "create"`
+     - `"target_note_id"`: ""
+     - `"titel"`: short clear title (e.g. "Familienfilme", "Urlaubsideen", "Packliste")
+     - `"is_list"`: true if the user dictates a list/enumeration or asks for a checklist/list; false for continuous free text
+     - `"inhalt"`: clean note body (if `is_list` is true, put one item per line separated by `\n`).
 ''';
 
     final endpoints = [
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
@@ -1411,10 +1457,16 @@ Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shop
           'items': {
             'type': 'OBJECT',
             'properties': {
+              'action': {
+                'type': 'STRING',
+                'enum': ['create', 'append'],
+              },
+              'target_note_id': {'type': 'STRING'},
               'titel': {'type': 'STRING'},
               'inhalt': {'type': 'STRING'},
+              'is_list': {'type': 'BOOLEAN'},
             },
-            'required': ['titel', 'inhalt'],
+            'required': ['action', 'target_note_id', 'titel', 'inhalt', 'is_list'],
           },
         },
       },
@@ -1426,20 +1478,20 @@ Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shop
 
     for (final baseUrl in endpoints) {
       final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 6);
+      client.connectionTimeout = const Duration(seconds: 8);
       try {
         final uri = Uri.parse('$baseUrl?key=${Uri.encodeComponent(cleanKey)}');
         final req = await client.postUrl(uri);
         req.headers.contentType = ContentType.json;
 
         final Map<String, dynamic> genConfig = {
-          'temperature': 0.0,
-          'maxOutputTokens': 512,
+          'temperature': 0.1,
+          'maxOutputTokens': 1024,
           'responseMimeType': 'application/json',
           'responseSchema': responseSchema,
         };
         if (baseUrl.contains('2.5')) {
-          genConfig['thinkingConfig'] = {'thinkingBudget': 0};
+          genConfig['thinkingConfig'] = {'thinkingBudget': 1024};
         }
 
         req.write(jsonEncode({
@@ -1453,7 +1505,7 @@ Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shop
           'generationConfig': genConfig,
         }));
 
-        final res = await req.close().timeout(const Duration(seconds: 10));
+        final res = await req.close().timeout(const Duration(seconds: 15));
         final body = await res.transform(utf8.decoder).join();
 
         if (res.statusCode == 404) {
@@ -1485,7 +1537,20 @@ Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shop
           return {'error': 'Empty parts from Gemini'};
         }
 
-        String jsonText = (parts[0]['text'] ?? '').toString().trim();
+        String jsonText = '';
+        for (final p in parts) {
+          final pMap = p as Map<String, dynamic>;
+          if (pMap['thought'] == true) continue;
+          final t = (pMap['text'] ?? '').toString();
+          if (t.trim().isNotEmpty) {
+            jsonText = t.trim();
+            break;
+          }
+        }
+        if (jsonText.isEmpty) {
+          jsonText = (parts.last['text'] ?? '').toString().trim();
+        }
+
         jsonText = jsonText.replaceAll(RegExp(r'^```json\s*|\s*```$'), '').trim();
         final firstBrace = jsonText.indexOf('{');
         final lastBrace = jsonText.lastIndexOf('}');
@@ -2497,12 +2562,15 @@ class _MainNavigationState extends State<MainNavigation> {
         _voiceHint = _s.t('KI wertet „$correctedText“ aus...', 'AI analyzing "$correctedText"...');
       });
 
+      final existingNotes = await FamilyNotesStore.loadNotes(widget.familieCode);
+
       final aiResult = await VoiceCommandParser.parseWithGemini(
         rawText: spokenText,
         apiKey: _geminiApiKey,
         activeTabIndex: _selectedIndex,
         familyMembers: _familyMembers,
         defaultPerson: widget.meinName,
+        existingNotes: existingNotes,
         isEn: _isEn,
       );
 
@@ -2635,13 +2703,56 @@ class _MainNavigationState extends State<MainNavigation> {
             final List<String> noteTitles = [];
             for (final n in notizen) {
               final map = Map<String, dynamic>.from(n as Map);
+              final action = (map['action'] ?? 'create').toString().trim();
+              final targetId = (map['target_note_id'] ?? '').toString().trim();
               final titel = (map['titel'] ?? _s.t('Notiz', 'Note')).toString().trim();
               final inhalt = (map['inhalt'] ?? '').toString().trim();
-              if (titel.isNotEmpty || inhalt.isNotEmpty) {
+              final bool isList = map['is_list'] == true;
+
+              if (titel.isEmpty && inhalt.isEmpty) continue;
+
+              Map<String, dynamic>? matchedNote;
+              if (action == 'append' && existingNotes.isNotEmpty) {
+                if (targetId.isNotEmpty) {
+                  for (final ex in existingNotes) {
+                    if ('${ex['id']}' == targetId) {
+                      matchedNote = ex;
+                      break;
+                    }
+                  }
+                }
+                if (matchedNote == null && titel.isNotEmpty) {
+                  final lowerTitle = titel.toLowerCase();
+                  for (final ex in existingNotes) {
+                    final exTitle = (ex['titel'] ?? '').toString().trim().toLowerCase();
+                    if (exTitle == lowerTitle ||
+                        exTitle.contains(lowerTitle) ||
+                        lowerTitle.contains(exTitle)) {
+                      matchedNote = ex;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              if (matchedNote != null) {
+                await FamilyNotesStore.appendToNote(
+                  familieCode: widget.familieCode,
+                  note: matchedNote,
+                  addition: inhalt.isNotEmpty ? inhalt : titel,
+                  forceList: isList,
+                );
+                final matchedTitle = (matchedNote['titel'] ?? titel).toString();
+                noteTitles.add('${_s.t('Ergänzt', 'Updated')}: $matchedTitle');
+              } else {
+                final formattedBody = FamilyNotesStore.encodeContent(
+                  rawText: inhalt,
+                  isList: isList,
+                );
                 await FamilyNotesStore.addNote(
                   familieCode: widget.familieCode,
                   titel: titel.isEmpty ? _s.t('Notiz', 'Note') : titel,
-                  inhalt: inhalt,
+                  inhalt: formattedBody,
                   autor: widget.meinName,
                 );
                 noteTitles.add(titel.isEmpty ? inhalt : titel);
@@ -5280,7 +5391,28 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
 
 // ==================== FAMILIEN-NOTIZEN SPEICHER (CLOUD + LOKALER FALLBACK) ====================
 class FamilyNotesStore {
+  static const String listPrefix = '[LIST]';
   static String _cacheKey(String familieCode) => 'family_notes_cache_v1_$familieCode';
+
+  static bool isListContent(String rawInhalt) => rawInhalt.startsWith(listPrefix);
+
+  static List<String> parseListItems(String rawInhalt) {
+    final body = isListContent(rawInhalt) ? rawInhalt.substring(listPrefix.length) : rawInhalt;
+    return body
+        .split('\n')
+        .map((line) => line.replaceFirst(RegExp(r'^\s*[-•*]\s*'), '').trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+  }
+
+  static String encodeContent({required String rawText, required bool isList}) {
+    final trimmed = rawText.trim();
+    if (!isList) {
+      return isListContent(trimmed) ? trimmed.substring(listPrefix.length).trim() : trimmed;
+    }
+    final items = parseListItems(trimmed);
+    return '$listPrefix${items.join('\n')}';
+  }
 
   static Future<List<Map<String, dynamic>>> loadNotes(String familieCode) async {
     final prefs = await SharedPreferences.getInstance();
@@ -5339,21 +5471,60 @@ class FamilyNotesStore {
     required String inhalt,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    try {
-      await Supabase.instance.client.from('familien_notizen').update({
-        'titel': titel,
-        'inhalt': inhalt,
-      }).eq('id', id);
-    } catch (_) {
-      final current = await loadNotes(familieCode);
-      for (final n in current) {
-        if ('${n['id']}' == '$id') {
-          n['titel'] = titel;
-          n['inhalt'] = inhalt;
+    final idStr = '$id';
+    if (!idStr.startsWith('local_') && id != null) {
+      try {
+        await Supabase.instance.client.from('familien_notizen').update({
+          'titel': titel,
+          'inhalt': inhalt,
+        }).eq('id', id);
+      } catch (_) {}
+    }
+
+    final current = await loadNotes(familieCode);
+    for (final n in current) {
+      if ('${n['id']}' == idStr) {
+        n['titel'] = titel;
+        n['inhalt'] = inhalt;
+      }
+    }
+    await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+  }
+
+  static Future<void> appendToNote({
+    required String familieCode,
+    required Map<String, dynamic> note,
+    required String addition,
+    bool forceList = false,
+  }) async {
+    final cleanAddition = addition.trim();
+    if (cleanAddition.isEmpty) return;
+
+    final existingRaw = (note['inhalt'] ?? '').toString();
+    final existingTitle = (note['titel'] ?? '').toString();
+    final bool treatAsList = isListContent(existingRaw) || forceList;
+
+    String updatedInhalt;
+    if (treatAsList) {
+      final existingItems = parseListItems(existingRaw);
+      final newItems = parseListItems(cleanAddition);
+      for (final item in newItems) {
+        if (!existingItems.any((e) => e.toLowerCase() == item.toLowerCase())) {
+          existingItems.add(item);
         }
       }
-      await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+      updatedInhalt = '$listPrefix${existingItems.join('\n')}';
+    } else {
+      final cleanExisting = existingRaw.trim();
+      updatedInhalt = cleanExisting.isEmpty ? cleanAddition : '$cleanExisting\n$cleanAddition';
     }
+
+    await updateNote(
+      familieCode: familieCode,
+      id: note['id'],
+      titel: existingTitle,
+      inhalt: updatedInhalt,
+    );
   }
 
   static Future<void> deleteNote({
@@ -5361,16 +5532,19 @@ class FamilyNotesStore {
     required dynamic id,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    try {
-      await Supabase.instance.client.from('familien_notizen').delete().eq('id', id);
-    } catch (_) {}
+    final idStr = '$id';
+    if (!idStr.startsWith('local_') && id != null) {
+      try {
+        await Supabase.instance.client.from('familien_notizen').delete().eq('id', id);
+      } catch (_) {}
+    }
     final current = await loadNotes(familieCode);
-    current.removeWhere((n) => '${n['id']}' == '$id');
+    current.removeWhere((n) => '${n['id']}' == idStr);
     await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
   }
 }
 
-// ==================== NOTIZEN SCREEN (OHNE KATEGORIEN) ====================
+// ==================== NOTIZEN SCREEN (FREITEXT & LISTENPUNKTE) ====================
 class NotizenScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -5417,95 +5591,266 @@ class _NotizenScreenState extends State<NotizenScreen> {
 
   void _openNoteEditor({Map<String, dynamic>? existing}) {
     final isEdit = existing != null;
+    final rawInhalt = existing?['inhalt']?.toString() ?? '';
+    bool isListMode = isEdit ? FamilyNotesStore.isListContent(rawInhalt) : false;
+
     final titelCtrl = TextEditingController(text: existing?['titel']?.toString() ?? '');
-    final inhaltCtrl = TextEditingController(text: existing?['inhalt']?.toString() ?? '');
+    final inhaltCtrl = TextEditingController(
+      text: isListMode
+          ? FamilyNotesStore.parseListItems(rawInhalt).join('\n')
+          : rawInhalt,
+    );
+    final newPointCtrl = TextEditingController();
+    final List<String> listItems = isListMode ? FamilyNotesStore.parseListItems(rawInhalt) : [];
+
+    void addBulletPoint(StateSetter setDialogState) {
+      final val = newPointCtrl.text.trim();
+      if (val.isEmpty) return;
+      setDialogState(() {
+        listItems.add(val);
+        newPointCtrl.clear();
+      });
+    }
 
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFFF6F4EE),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-        title: Text(
-          isEdit
-              ? _s.t('Notiz bearbeiten', 'Edit Note')
-              : _s.t('Neue Familiennotiz', 'New Family Note'),
-          style: const TextStyle(fontWeight: FontWeight.w800),
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: titelCtrl,
-                  textCapitalization: TextCapitalization.sentences,
-                  decoration: InputDecoration(
-                    labelText: _s.t('Titel (z. B. Familienfilme)', 'Title (e.g. Family Movies)'),
-                    filled: true,
-                    fillColor: Colors.white,
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFFF6F4EE),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            isEdit
+                ? _s.t('Notiz bearbeiten', 'Edit Note')
+                : _s.t('Neue Familiennotiz', 'New Family Note'),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(14)),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () {
+                              if (!isListMode) return;
+                              setDialogState(() {
+                                if (newPointCtrl.text.trim().isNotEmpty) {
+                                  listItems.add(newPointCtrl.text.trim());
+                                  newPointCtrl.clear();
+                                }
+                                inhaltCtrl.text = listItems.join('\n');
+                                isListMode = false;
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              decoration: BoxDecoration(
+                                color: !isListMode ? const Color(0xFFF3D078) : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              alignment: Alignment.center,
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(Icons.notes_rounded, size: 16, color: Colors.black87),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    _s.t('Freitext', 'Free text'),
+                                    style: TextStyle(fontWeight: !isListMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () {
+                              if (isListMode) return;
+                              setDialogState(() {
+                                listItems
+                                  ..clear()
+                                  ..addAll(FamilyNotesStore.parseListItems(inhaltCtrl.text));
+                                isListMode = true;
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              decoration: BoxDecoration(
+                                color: isListMode ? const Color(0xFFF3D078) : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              alignment: Alignment.center,
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Icon(Icons.format_list_bulleted_rounded, size: 16, color: Colors.black87),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    _s.t('Listenpunkte', 'Bullet list'),
+                                    style: TextStyle(fontWeight: isListMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: inhaltCtrl,
-                  minLines: 4,
-                  maxLines: 8,
-                  textCapitalization: TextCapitalization.sentences,
-                  decoration: InputDecoration(
-                    labelText: _s.t('Ideen, Filme oder Punkte...', 'Ideas, movies, or items...'),
-                    alignLabelWithHint: true,
-                    filled: true,
-                    fillColor: Colors.white,
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: titelCtrl,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Titel (z. B. Familienfilme)', 'Title (e.g. Family Movies)'),
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    ),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 10),
+                  if (!isListMode)
+                    TextField(
+                      controller: inhaltCtrl,
+                      minLines: 4,
+                      maxLines: 8,
+                      textCapitalization: TextCapitalization.sentences,
+                      decoration: InputDecoration(
+                        labelText: _s.t('Notiztext eingeben...', 'Enter note text...'),
+                        alignLabelWithHint: true,
+                        filled: true,
+                        fillColor: Colors.white,
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                      ),
+                    )
+                  else ...[
+                    if (listItems.isNotEmpty)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Column(
+                          children: listItems.asMap().entries.map((entry) {
+                            final idx = entry.key;
+                            final text = entry.value;
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xFFE56B55),
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      text,
+                                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                  GestureDetector(
+                                    onTap: () => setDialogState(() => listItems.removeAt(idx)),
+                                    child: const Icon(Icons.close, size: 17, color: Colors.black38),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: newPointCtrl,
+                            textCapitalization: TextCapitalization.sentences,
+                            onSubmitted: (_) => addBulletPoint(setDialogState),
+                            decoration: InputDecoration(
+                              hintText: _s.t('Neuen Punkt hinzufügen...', 'Add bullet point...'),
+                              isDense: true,
+                              filled: true,
+                              fillColor: Colors.white,
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton(
+                          style: IconButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
+                          icon: const Icon(Icons.add, color: Colors.black87, size: 20),
+                          onPressed: () => addBulletPoint(setDialogState),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFF3D078),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
             ),
-            onPressed: () async {
-              final t = titelCtrl.text.trim();
-              final c = inhaltCtrl.text.trim();
-              if (t.isEmpty && c.isEmpty) return;
-              Navigator.pop(ctx);
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFF3D078),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onPressed: () async {
+                final t = titelCtrl.text.trim();
+                if (isListMode && newPointCtrl.text.trim().isNotEmpty) {
+                  listItems.add(newPointCtrl.text.trim());
+                }
+                final rawBody = isListMode ? listItems.join('\n') : inhaltCtrl.text.trim();
+                if (t.isEmpty && rawBody.isEmpty) return;
+                Navigator.pop(ctx);
 
-              final finalTitle = t.isEmpty ? _s.t('Notiz', 'Note') : t;
-              if (isEdit) {
-                await FamilyNotesStore.updateNote(
-                  familieCode: widget.familieCode,
-                  id: existing['id'],
-                  titel: finalTitle,
-                  inhalt: c,
+                final finalTitle = t.isEmpty ? _s.t('Notiz', 'Note') : t;
+                final encodedBody = FamilyNotesStore.encodeContent(
+                  rawText: rawBody,
+                  isList: isListMode,
                 );
-              } else {
-                await FamilyNotesStore.addNote(
-                  familieCode: widget.familieCode,
-                  titel: finalTitle,
-                  inhalt: c,
-                  autor: widget.meinName,
-                );
-              }
-              await _fetchNotes();
-            },
-            child: Text(
-              _s.t('Speichern', 'Save'),
-              style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
+
+                if (isEdit) {
+                  await FamilyNotesStore.updateNote(
+                    familieCode: widget.familieCode,
+                    id: existing['id'],
+                    titel: finalTitle,
+                    inhalt: encodedBody,
+                  );
+                } else {
+                  await FamilyNotesStore.addNote(
+                    familieCode: widget.familieCode,
+                    titel: finalTitle,
+                    inhalt: encodedBody,
+                    autor: widget.meinName,
+                  );
+                }
+                await _fetchNotes();
+              },
+              child: Text(
+                _s.t('Speichern', 'Save'),
+                style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -5604,8 +5949,10 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                 itemBuilder: (context, index) {
                                   final note = _notes[index];
                                   final titel = (note['titel'] ?? '').toString();
-                                  final inhalt = (note['inhalt'] ?? '').toString();
+                                  final rawInhalt = (note['inhalt'] ?? '').toString();
                                   final autor = (note['autor'] ?? '').toString();
+                                  final isList = FamilyNotesStore.isListContent(rawInhalt);
+                                  final bulletItems = isList ? FamilyNotesStore.parseListItems(rawInhalt) : <String>[];
 
                                   return GestureDetector(
                                     onTap: () => _openNoteEditor(existing: note),
@@ -5615,8 +5962,11 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                       decoration: BoxDecoration(
                                         color: Colors.white,
                                         borderRadius: BorderRadius.circular(18),
-                                        border: const Border(
-                                          left: BorderSide(color: Color(0xFFF3D078), width: 4),
+                                        border: Border(
+                                          left: BorderSide(
+                                            color: isList ? const Color(0xFFE56B55) : const Color(0xFFF3D078),
+                                            width: 4,
+                                          ),
                                         ),
                                       ),
                                       child: Column(
@@ -5649,10 +5999,39 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                               ),
                                             ],
                                           ),
-                                          if (inhalt.isNotEmpty) ...[
+                                          if (isList && bulletItems.isNotEmpty) ...[
+                                            const SizedBox(height: 8),
+                                            ...bulletItems.map((item) => Padding(
+                                                  padding: const EdgeInsets.only(bottom: 4),
+                                                  child: Row(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    children: [
+                                                      Container(
+                                                        margin: const EdgeInsets.only(top: 6, right: 8),
+                                                        width: 6,
+                                                        height: 6,
+                                                        decoration: const BoxDecoration(
+                                                          color: Color(0xFFE56B55),
+                                                          shape: BoxShape.circle,
+                                                        ),
+                                                      ),
+                                                      Expanded(
+                                                        child: Text(
+                                                          item,
+                                                          style: const TextStyle(
+                                                            fontSize: 13.5,
+                                                            height: 1.3,
+                                                            color: Colors.black87,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                )),
+                                          ] else if (!isList && rawInhalt.isNotEmpty) ...[
                                             const SizedBox(height: 6),
                                             Text(
-                                              inhalt,
+                                              rawInhalt,
                                               style: const TextStyle(
                                                 fontSize: 13.5,
                                                 height: 1.35,
