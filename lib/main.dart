@@ -96,7 +96,6 @@ class FamilySettingsStore {
     await prefs.setString(_langKey, lang);
   }
 
-  /// Prüft in Supabase & Lokal, ob ein Familien-Code existiert und ob eine PIN gesetzt ist.
   static Future<({bool exists, String? requiredPin, List<FamilyMember> members})> inspectFamilyCode(
       String rawCode) async {
     final code = rawCode.trim().toUpperCase();
@@ -117,7 +116,6 @@ class FamilySettingsStore {
         return (exists: true, requiredPin: pin.isEmpty ? null : pin, members: members);
       }
 
-      // Falls noch kein Eintrag in familien_einstellungen existiert, prüfen ob schon Termine/Einkäufe da sind
       final existingTermine = await Supabase.instance.client
           .from('familien_termine')
           .select('id')
@@ -142,9 +140,7 @@ class FamilySettingsStore {
       if ((existingNotizen as List).isNotEmpty) {
         return (exists: true, requiredPin: null, members: <FamilyMember>[]);
       }
-    } catch (_) {
-      // Fallback ohne Blockade bei Offline-Start
-    }
+    } catch (_) {}
     return (exists: false, requiredPin: null, members: <FamilyMember>[]);
   }
 
@@ -241,7 +237,6 @@ class FamilySettingsStore {
       });
       return null;
     } catch (e) {
-      // Fallback falls Spalte pin_code in Supabase noch nicht angelegt wurde
       try {
         await Supabase.instance.client.from('familien_einstellungen').upsert({
           'familie_code': familieCode,
@@ -286,6 +281,173 @@ class FamilySettingsStore {
     } else {
       await prefs.setInt(_targetCalendarIdKey, id);
       if (name != null) await prefs.setString(_targetCalendarNameKey, name);
+    }
+  }
+}
+
+// ==================== AUFGABEN & ERINNERUNGEN SPEICHER (CLOUD + LOKAL) ====================
+class FamilyTasksStore {
+  static String _cacheKey(String familieCode) => 'family_tasks_cache_v1_$familieCode';
+  static String _doneKey(String familieCode) => 'family_tasks_done_v1_$familieCode';
+
+  static Future<Set<String>> _loadLocalDoneIds(String familieCode) async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_doneKey(familieCode)) ?? []).toSet();
+  }
+
+  static Future<void> _setLocalDone(String familieCode, String id, bool done) async {
+    final prefs = await SharedPreferences.getInstance();
+    final set = (prefs.getStringList(_doneKey(familieCode)) ?? []).toSet();
+    if (done) {
+      set.add(id);
+    } else {
+      set.remove(id);
+    }
+    await prefs.setStringList(_doneKey(familieCode), set.toList());
+  }
+
+  static Future<List<Map<String, dynamic>>> loadTasks({
+    required String familieCode,
+    required String startIso,
+    required String endIso,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final doneIds = await _loadLocalDoneIds(familieCode);
+    List<Map<String, dynamic>> combined = [];
+
+    try {
+      final response = await Supabase.instance.client
+          .from('familien_aufgaben')
+          .select()
+          .eq('familie_code', familieCode)
+          .gte('datum', startIso)
+          .lte('datum', endIso);
+
+      combined = List<Map<String, dynamic>>.from(response);
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(combined));
+    } catch (_) {
+      final raw = prefs.getString(_cacheKey(familieCode));
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw) as List<dynamic>;
+          combined = decoded
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .where((t) {
+                final d = (t['datum'] ?? '').toString();
+                return d.compareTo(startIso) >= 0 && d.compareTo(endIso) <= 0;
+              })
+              .toList();
+        } catch (_) {}
+      }
+    }
+
+    for (final item in combined) {
+      final idStr = '${item['id']}';
+      if (item['erledigt'] == null) {
+        item['erledigt'] = doneIds.contains(idStr);
+      } else if (doneIds.contains(idStr)) {
+        item['erledigt'] = true;
+      }
+    }
+    return combined;
+  }
+
+  static Future<dynamic> addTask({
+    required String familieCode,
+    required String titel,
+    required String datumIso,
+    required String uhrzeit,
+    required String person,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final payload = <String, dynamic>{
+      'familie_code': familieCode,
+      'titel': titel,
+      'datum': datumIso,
+      'uhrzeit': uhrzeit,
+      'person': person,
+      'erledigt': false,
+    };
+
+    try {
+      final inserted = await Supabase.instance.client
+          .from('familien_aufgaben')
+          .insert(payload)
+          .select()
+          .maybeSingle();
+      return inserted?['id'];
+    } catch (_) {
+      final raw = prefs.getString(_cacheKey(familieCode));
+      List<Map<String, dynamic>> list = [];
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          list = (jsonDecode(raw) as List<dynamic>)
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+        } catch (_) {}
+      }
+      final localId = 'task_${DateTime.now().millisecondsSinceEpoch}';
+      payload['id'] = localId;
+      list.add(payload);
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
+      return localId;
+    }
+  }
+
+  static Future<void> toggleTask({
+    required String familieCode,
+    required dynamic id,
+    required bool erledigt,
+  }) async {
+    final idStr = '$id';
+    await _setLocalDone(familieCode, idStr, erledigt);
+    final prefs = await SharedPreferences.getInstance();
+
+    if (!idStr.startsWith('task_')) {
+      try {
+        await Supabase.instance.client
+            .from('familien_aufgaben')
+            .update({'erledigt': erledigt})
+            .eq('id', id);
+      } catch (_) {}
+    }
+
+    final raw = prefs.getString(_cacheKey(familieCode));
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final list = (jsonDecode(raw) as List<dynamic>)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        for (final item in list) {
+          if ('${item['id']}' == idStr) {
+            item['erledigt'] = erledigt;
+          }
+        }
+        await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
+      } catch (_) {}
+    }
+  }
+
+  static Future<void> deleteTask({
+    required String familieCode,
+    required dynamic id,
+  }) async {
+    final idStr = '$id';
+    final prefs = await SharedPreferences.getInstance();
+    if (!idStr.startsWith('task_')) {
+      try {
+        await Supabase.instance.client.from('familien_aufgaben').delete().eq('id', id);
+      } catch (_) {}
+    }
+    final raw = prefs.getString(_cacheKey(familieCode));
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final list = (jsonDecode(raw) as List<dynamic>)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        list.removeWhere((item) => '${item['id']}' == idStr);
+        await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
+      } catch (_) {}
     }
   }
 }
@@ -373,6 +535,7 @@ class SystemCalendarHelper {
     required String person,
     int? targetCalendarId,
     bool isEn = false,
+    bool isTask = false,
   }) async {
     try {
       final parts = datumIso.split('-');
@@ -396,14 +559,15 @@ class SystemCalendarHelper {
         final mm = int.tryParse(tParts[1]) ?? 0;
         final localStart = DateTime(y, m, d, hh, mm);
         beginMillis = localStart.millisecondsSinceEpoch;
-        endMillis = localStart.add(const Duration(hours: 1)).millisecondsSinceEpoch;
+        endMillis = localStart.add(Duration(minutes: isTask ? 30 : 60)).millisecondsSinceEpoch;
       }
 
+      final prefix = isTask ? (isEn ? 'Reminder: ' : 'Erinnerung: ') : '';
       final Map<String, dynamic> args = {
-        'title': '$titel ($person)',
+        'title': '$prefix$titel ($person)',
         'description': isEn
-            ? '$_syncTag Shared family event for $person'
-            : '$_syncTag Geteilter Familientermin für $person',
+            ? '$_syncTag Shared family ${isTask ? 'reminder' : 'event'} for $person'
+            : '$_syncTag Geteilte Familien-${isTask ? 'Erinnerung' : 'Termin'} für $person',
         'beginMillis': beginMillis,
         'endMillis': endMillis,
         'allDay': isAllDay,
@@ -622,11 +786,6 @@ class _SetupScreenState extends State<SetupScreen> {
   bool _isCreateNewMode = false;
   bool _isChecking = false;
 
-  @override
-  void initState() {
-    super.initState();
-  }
-
   void _switchMode(bool createNew) {
     setState(() {
       _isCreateNewMode = createNew;
@@ -663,7 +822,6 @@ class _SetupScreenState extends State<SetupScreen> {
 
     if (_isCreateNewMode) {
       if (info.exists) {
-        // Kollisionsschutz: Code existiert bereits!
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             backgroundColor: const Color(0xFFE56B55),
@@ -680,7 +838,6 @@ class _SetupScreenState extends State<SetupScreen> {
       return;
     }
 
-    // Modus: Bestehender Familie beitreten
     if (!info.exists) {
       final confirmCreate = await showDialog<bool>(
         context: context,
@@ -710,7 +867,6 @@ class _SetupScreenState extends State<SetupScreen> {
       return;
     }
 
-    // Code existiert -> PIN prüfen, falls gesetzt
     if (info.requiredPin != null && info.requiredPin!.isNotEmpty) {
       if (pin != info.requiredPin) {
         final enteredPin = await _askForPinDialog(s, code);
@@ -728,7 +884,6 @@ class _SetupScreenState extends State<SetupScreen> {
         }
       }
     } else if (info.members.isNotEmpty) {
-      // Zusätzliche Sicherheitsabfrage bei bestehender Familie ohne PIN
       final memberPreview = info.members.map((m) => m.name).join(', ');
       final confirmJoin = await showDialog<bool>(
         context: context,
@@ -812,7 +967,6 @@ class _SetupScreenState extends State<SetupScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Sprachumschalter oben rechts
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
@@ -846,8 +1000,6 @@ class _SetupScreenState extends State<SetupScreen> {
                 style: const TextStyle(color: Colors.black54, fontSize: 14),
               ),
               const SizedBox(height: 20),
-
-              // Modus-Auswahl: Beitreten vs. Neu erstellen
               Container(
                 padding: const EdgeInsets.all(4),
                 decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(16)),
@@ -891,7 +1043,6 @@ class _SetupScreenState extends State<SetupScreen> {
                 ),
               ),
               const SizedBox(height: 18),
-
               TextField(
                 controller: _nameController,
                 textCapitalization: TextCapitalization.words,
@@ -1074,10 +1225,11 @@ Speech transcript: "$rawText"
 IMPORTANT for name correction:
 Speech recognition often mishears family member names. Always map similar-sounding names in context to [$memberNames] and assign "person" to the matching member (fallback: "$defaultPerson").
 
-Extract calendar events ("termine"), shopping items ("einkauefe"), and family notes/ideas ("notizen"), removing filler words.
-Events: "datum" as YYYY-MM-DD, "uhrzeit" as HH:MM (24h) or "$allDayStr", "person" from [$memberNames]. Keep event title in the user's spoken language.
-Shopping: split items individually, keep quantities/types. "kategorie" must be one of: "Supermarkt", "Drogerie", "Bäcker".
-Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes into "notizen" with a short "titel", "inhalt" (content), and "kategorie" (e.g. "Allgemein", "Filme", "Urlaub", "Basteln").
+Extract calendar events ("termine"), calendar tasks/reminders ("aufgaben"), shopping items ("einkauefe"), and family notes/ideas ("notizen"), removing filler words (like "Erinnere mich ... daran", "Remind me to").
+- Events ("termine"): appointments with others, outings, birthdays, sports. "datum" as YYYY-MM-DD, "uhrzeit" as HH:MM (24h) or "$allDayStr", "person" from [$memberNames].
+- Tasks / Reminders ("aufgaben"): reminders or to-dos on a specific day/time (e.g. "Erinnere mich morgen früh um 8 daran die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow's YYYY-MM-DD, uhrzeit: "08:00", person: "$defaultPerson").
+- Shopping ("einkauefe"): split items individually, keep quantities/types. "kategorie" must be one of: "Supermarkt", "Drogerie", "Bäcker".
+- Notes ("notizen"): ideas, movie lists, vacation ideas, craft ideas or general notes without a date.
 ''';
 
     final endpoints = [
@@ -1090,6 +1242,19 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
       'type': 'OBJECT',
       'properties': {
         'termine': {
+          'type': 'ARRAY',
+          'items': {
+            'type': 'OBJECT',
+            'properties': {
+              'titel': {'type': 'STRING'},
+              'datum': {'type': 'STRING'},
+              'uhrzeit': {'type': 'STRING'},
+              'person': {'type': 'STRING'},
+            },
+            'required': ['titel', 'datum', 'uhrzeit', 'person'],
+          },
+        },
+        'aufgaben': {
           'type': 'ARRAY',
           'items': {
             'type': 'OBJECT',
@@ -1123,13 +1288,12 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
             'properties': {
               'titel': {'type': 'STRING'},
               'inhalt': {'type': 'STRING'},
-              'kategorie': {'type': 'STRING'},
             },
-            'required': ['titel', 'inhalt', 'kategorie'],
+            'required': ['titel', 'inhalt'],
           },
         },
       },
-      'required': ['termine', 'einkauefe', 'notizen'],
+      'required': ['termine', 'aufgaben', 'einkauefe', 'notizen'],
     };
 
     String lastError = 'Unknown error';
@@ -1218,6 +1382,16 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
 
   static String detectIntentType(String raw, int activeTabIndex) {
     final lower = raw.toLowerCase();
+    if (lower.startsWith('erinnere') ||
+        lower.contains('erinnerung') ||
+        lower.startsWith('aufgabe') ||
+        lower.startsWith('todo') ||
+        lower.startsWith('to-do') ||
+        lower.startsWith('remind') ||
+        lower.contains('reminder') ||
+        lower.startsWith('task')) {
+      return 'aufgabe';
+    }
     if (lower.startsWith('notiz') ||
         lower.contains('notizen') ||
         lower.startsWith('note') ||
@@ -1266,40 +1440,19 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
       cleaned = isEn ? 'New note' : 'Neue Notiz';
     }
     final lower = cleaned.toLowerCase();
-    String kat = 'Allgemein';
     String defaultTitle = isEn ? 'Quick Note' : 'Schnellnotiz';
     if (lower.contains('film') || lower.contains('kino') || lower.contains('movie')) {
-      kat = 'Filme';
       defaultTitle = isEn ? 'Family Movies' : 'Familienfilme';
     } else if (lower.contains('urlaub') || lower.contains('reise') || lower.contains('vacation') || lower.contains('trip')) {
-      kat = 'Urlaub';
       defaultTitle = isEn ? 'Vacation Ideas' : 'Urlaubsideen';
     } else if (lower.contains('bastel') || lower.contains('diy') || lower.contains('craft')) {
-      kat = 'Basteln';
       defaultTitle = isEn ? 'Craft Ideas' : 'Bastelideen';
     }
     final cap = cleaned[0].toUpperCase() + cleaned.substring(1);
     return {
       'titel': defaultTitle,
       'inhalt': cap,
-      'kategorie': kat,
     };
-  }
-
-  static bool isTerminCommand(String raw, int activeTabIndex) {
-    final lower = raw.toLowerCase();
-    if (lower.startsWith('termin') || lower.contains('kalender') || lower.startsWith('event') || lower.contains('calendar') || lower.startsWith('appointment')) {
-      return true;
-    }
-    if (lower.startsWith('einkauf') || lower.contains('einkaufsliste') || lower.startsWith('kaufe ') || lower.startsWith('buy ') || lower.contains('shopping')) {
-      return false;
-    }
-    final hasTime = RegExp(r'\b\d{1,2}(:\d{2}|\s*(uhr|am|pm))\b').hasMatch(lower);
-    final hasDayWord = RegExp(
-            r'\b(heute|morgen|übermorgen|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b')
-        .hasMatch(lower);
-    if (hasTime || hasDayWord) return true;
-    return activeTabIndex == 0;
   }
 
   static List<String> parseEinkaufItems(String raw) {
@@ -1374,6 +1527,7 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
     List<FamilyMember> members,
     String defaultPerson, {
     bool isEn = false,
+    bool isTask = false,
   }) {
     String text = normalizeFamilyNamesInText(raw.trim(), members);
     final person = detectPersonFromText(text, members, defaultPerson);
@@ -1381,7 +1535,18 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
     DateTime targetDate = DateTime(now.year, now.month, now.day);
     String uhrzeit = isEn ? 'All day' : 'Ganztägig';
 
+    text = text.replaceFirst(
+      RegExp(
+        r'^(bitte\s+|please\s+)?(erinnere\s+mich|erinnerung|neue\s+aufgabe|aufgabe|todo|to-do|remind\s+me|reminder|task)\s*:?\s*',
+        caseSensitive: false,
+      ),
+      '',
+    );
+
     final lower = text.toLowerCase();
+    final bool isMorning = RegExp(r'\b(früh|morgens|in\s+the\s+morning)\b', caseSensitive: false).hasMatch(lower);
+    final bool isEvening = RegExp(r'\b(abends|in\s+the\s+evening)\b', caseSensitive: false).hasMatch(lower);
+
     if (lower.contains('übermorgen') || lower.contains('day after tomorrow')) {
       targetDate = targetDate.add(const Duration(days: 2));
       text = text.replaceAll(RegExp(r'\b(übermorgen|the\s+day\s+after\s+tomorrow|day\s+after\s+tomorrow)\b', caseSensitive: false), '');
@@ -1411,9 +1576,13 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
       }
     }
 
-    // 24h / "17 Uhr" oder "5 pm" / "5:30 pm"
+    text = text.replaceAll(RegExp(r'\b(früh|morgens|abends|in\s+the\s+morning|in\s+the\s+evening)\b', caseSensitive: false), '');
+
     final amPmMatch = RegExp(r'(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b', caseSensitive: false).firstMatch(text);
-    final deTimeMatch = RegExp(r'(?:um\s+|at\s+)?(\d{1,2})(?::(\d{2}))?\s*uhr\b|\b(\d{1,2}):(\d{2})\b', caseSensitive: false).firstMatch(text);
+    final deTimeMatch = RegExp(
+      r'(?:um\s+|at\s+)?(\d{1,2})(?::(\d{2}))?\s*uhr\b|\b(\d{1,2}):(\d{2})\b|\b(?:um|at)\s+(\d{1,2})\b',
+      caseSensitive: false,
+    ).firstMatch(text);
 
     if (amPmMatch != null) {
       int h = int.tryParse(amPmMatch.group(1) ?? '12') ?? 12;
@@ -1424,18 +1593,31 @@ Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes 
       uhrzeit = '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
       text = text.replaceFirst(amPmMatch.group(0)!, '');
     } else if (deTimeMatch != null) {
-      final hStr = deTimeMatch.group(1) ?? deTimeMatch.group(3) ?? '12';
+      final hStr = deTimeMatch.group(1) ?? deTimeMatch.group(3) ?? deTimeMatch.group(5) ?? '12';
       final mStr = deTimeMatch.group(2) ?? deTimeMatch.group(4) ?? '00';
-      final h = int.tryParse(hStr) ?? 12;
+      int h = int.tryParse(hStr) ?? 12;
       final m = int.tryParse(mStr) ?? 0;
+      if (isEvening && h < 12) h += 12;
+      if (isMorning && h == 12) h = 8;
       uhrzeit = '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
       text = text.replaceFirst(deTimeMatch.group(0)!, '');
+    } else if (isMorning) {
+      uhrzeit = '08:00';
+    } else if (isEvening) {
+      uhrzeit = '18:00';
     }
 
     text = text.replaceFirst(
         RegExp(r'^(neuer\s+|new\s+)?(familien|family\s+)?(termin|event|appointment)\s*:?\s*', caseSensitive: false), '');
+    text = text.replaceAll(RegExp(r'\b(daran|to)\b', caseSensitive: false), ' ');
+    text = text.replaceAll(RegExp(r'^[,.\s]+|[,.\s]+$'), '');
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (text.isEmpty) text = isEn ? 'Family Event' : 'Familientermin';
+
+    if (text.isEmpty) {
+      text = isTask
+          ? (isEn ? 'Reminder' : 'Erinnerung')
+          : (isEn ? 'Family Event' : 'Familientermin');
+    }
     text = text[0].toUpperCase() + text.substring(1);
 
     final datumIso = '${targetDate.year}-${targetDate.month.toString().padLeft(2, '0')}-${targetDate.day.toString().padLeft(2, '0')}';
@@ -1678,7 +1860,6 @@ class _MainNavigationState extends State<MainNavigation> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // SPRACHE / LANGUAGE
                     Text(
                       ds.t('SPRACHE / LANGUAGE', 'LANGUAGE / SPRACHE'),
                       style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
@@ -1727,8 +1908,6 @@ class _MainNavigationState extends State<MainNavigation> {
                       ),
                     ),
                     const Divider(height: 24),
-
-                    // FAMILIENMITGLIEDER
                     Text(
                       ds.t('FAMILIENMITGLIEDER & FARBEN (GETEILT)', 'FAMILY MEMBERS & COLORS (SHARED)'),
                       style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
@@ -1845,8 +2024,6 @@ class _MainNavigationState extends State<MainNavigation> {
                       ],
                     ),
                     const Divider(height: 24),
-
-                    // FAMILIEN-PIN SCHUTZ
                     Text(
                       ds.t('BEITRITTS-SCHUTZ (FAMILIEN-PIN)', 'JOIN PROTECTION (FAMILY PIN)'),
                       style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
@@ -1866,8 +2043,6 @@ class _MainNavigationState extends State<MainNavigation> {
                       ),
                     ),
                     const Divider(height: 24),
-
-                    // GOOGLE KALENDER EXPORT
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       activeColor: const Color(0xFFE56B55),
@@ -1877,8 +2052,8 @@ class _MainNavigationState extends State<MainNavigation> {
                       ),
                       subtitle: Text(
                         ds.t(
-                          'Überträgt neu erstellte Familientermine in den gewählten Unterkalender.',
-                          'Adds newly created family events to the selected calendar.',
+                          'Überträgt neu erstellte Familientermine & Erinnerungen in den gewählten Unterkalender.',
+                          'Adds newly created family events & reminders to the selected calendar.',
                         ),
                         style: const TextStyle(fontSize: 12),
                       ),
@@ -1955,8 +2130,6 @@ class _MainNavigationState extends State<MainNavigation> {
                         ),
                     ],
                     const Divider(height: 20),
-
-                    // KI-SPRACHERKENNUNG
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       activeColor: const Color(0xFFE56B55),
@@ -1966,8 +2139,8 @@ class _MainNavigationState extends State<MainNavigation> {
                       ),
                       subtitle: Text(
                         ds.t(
-                          'Erkennt komplexe Sätze, Familiennamen, Mengen und Kategorien.',
-                          'Understands complex sentences, family names, quantities, and categories.',
+                          'Erkennt komplexe Sätze, Erinnerungen, Familiennamen und Mengen.',
+                          'Understands complex sentences, reminders, family names, and quantities.',
                         ),
                         style: const TextStyle(fontSize: 12),
                       ),
@@ -2215,10 +2388,11 @@ class _MainNavigationState extends State<MainNavigation> {
 
       if (aiResult != null && !aiResult.containsKey('error')) {
         final termine = (aiResult['termine'] as List<dynamic>?) ?? [];
+        final aufgaben = (aiResult['aufgaben'] as List<dynamic>?) ?? [];
         final einkauefe = (aiResult['einkauefe'] as List<dynamic>?) ?? [];
         final notizen = (aiResult['notizen'] as List<dynamic>?) ?? [];
 
-        if (termine.isNotEmpty || einkauefe.isNotEmpty || notizen.isNotEmpty) {
+        if (termine.isNotEmpty || aufgaben.isNotEmpty || einkauefe.isNotEmpty || notizen.isNotEmpty) {
           try {
             final List<String> summaryParts = [];
             String? gcalWarning;
@@ -2264,6 +2438,44 @@ class _MainNavigationState extends State<MainNavigation> {
               }
             }
 
+            for (final a in aufgaben) {
+              final map = Map<String, dynamic>.from(a as Map);
+              final titel = VoiceCommandParser.normalizeFamilyNamesInText(
+                (map['titel'] ?? _s.t('Erinnerung', 'Reminder')).toString(),
+                _familyMembers,
+              );
+              final datum = (map['datum'] ?? '').toString();
+              final uhrzeit = (map['uhrzeit'] ?? _s.t('Ganztägig', 'All day')).toString();
+              final person = (map['person'] ?? widget.meinName).toString().trim().isEmpty
+                  ? widget.meinName
+                  : map['person'].toString().trim();
+
+              if (datum.isNotEmpty) {
+                final taskId = await FamilyTasksStore.addTask(
+                  familieCode: widget.familieCode,
+                  titel: titel,
+                  datumIso: datum,
+                  uhrzeit: uhrzeit,
+                  person: person,
+                );
+
+                if (_syncGoogleCalendar) {
+                  gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                    cloudId: taskId,
+                    titel: titel,
+                    datumIso: datum,
+                    uhrzeit: uhrzeit,
+                    person: person,
+                    targetCalendarId: _targetCalendarId,
+                    isEn: _isEn,
+                    isTask: true,
+                  );
+                }
+
+                summaryParts.add('${_s.t('Aufgabe', 'Task')}: $titel ($person, $uhrzeit)');
+              }
+            }
+
             const validKats = {'Supermarkt', 'Drogerie', 'Bäcker'};
             final List<String> itemNames = [];
             for (final e in einkauefe) {
@@ -2291,13 +2503,11 @@ class _MainNavigationState extends State<MainNavigation> {
               final map = Map<String, dynamic>.from(n as Map);
               final titel = (map['titel'] ?? _s.t('Notiz', 'Note')).toString().trim();
               final inhalt = (map['inhalt'] ?? '').toString().trim();
-              final kat = (map['kategorie'] ?? 'Allgemein').toString().trim();
               if (titel.isNotEmpty || inhalt.isNotEmpty) {
                 await FamilyNotesStore.addNote(
                   familieCode: widget.familieCode,
                   titel: titel.isEmpty ? _s.t('Notiz', 'Note') : titel,
                   inhalt: inhalt,
-                  kategorie: kat.isEmpty ? 'Allgemein' : kat,
                   autor: widget.meinName,
                 );
                 noteTitles.add(titel.isEmpty ? inhalt : titel);
@@ -2308,11 +2518,11 @@ class _MainNavigationState extends State<MainNavigation> {
             }
 
             setState(() {
-              if (termine.isNotEmpty && einkauefe.isEmpty && notizen.isEmpty) {
+              if ((termine.isNotEmpty || aufgaben.isNotEmpty) && einkauefe.isEmpty && notizen.isEmpty) {
                 _selectedIndex = 0;
-              } else if (einkauefe.isNotEmpty && termine.isEmpty && notizen.isEmpty) {
+              } else if (einkauefe.isNotEmpty && termine.isEmpty && aufgaben.isEmpty && notizen.isEmpty) {
                 _selectedIndex = 1;
-              } else if (notizen.isNotEmpty && termine.isEmpty && einkauefe.isEmpty) {
+              } else if (notizen.isNotEmpty && termine.isEmpty && aufgaben.isEmpty && einkauefe.isEmpty) {
                 _selectedIndex = 2;
               }
               _refreshTick++;
@@ -2320,7 +2530,7 @@ class _MainNavigationState extends State<MainNavigation> {
 
             if (mounted && summaryParts.isNotEmpty) {
               final calLabel = _targetCalendarName ?? 'Google Calendar';
-              final suffix = (_syncGoogleCalendar && gcalWarning == null && termine.isNotEmpty)
+              final suffix = (_syncGoogleCalendar && gcalWarning == null && (termine.isNotEmpty || aufgaben.isNotEmpty))
                   ? ' (+ $calLabel)'
                   : (gcalWarning != null ? ' [Calendar error: $gcalWarning]' : '');
               ScaffoldMessenger.of(context).showSnackBar(
@@ -2357,7 +2567,56 @@ class _MainNavigationState extends State<MainNavigation> {
     final intentType = VoiceCommandParser.detectIntentType(correctedText, _selectedIndex);
 
     try {
-      if (intentType == 'termin') {
+      if (intentType == 'aufgabe') {
+        final parsed = VoiceCommandParser.parseTermin(
+          correctedText,
+          _familyMembers,
+          widget.meinName,
+          isEn: _isEn,
+          isTask: true,
+        );
+        final taskId = await FamilyTasksStore.addTask(
+          familieCode: widget.familieCode,
+          titel: parsed['titel'],
+          datumIso: parsed['datum'],
+          uhrzeit: parsed['uhrzeit'],
+          person: parsed['person'],
+        );
+
+        String? gcalWarning;
+        if (_syncGoogleCalendar) {
+          gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+            cloudId: taskId,
+            titel: parsed['titel'],
+            datumIso: parsed['datum'],
+            uhrzeit: parsed['uhrzeit'],
+            person: parsed['person'],
+            targetCalendarId: _targetCalendarId,
+            isEn: _isEn,
+            isTask: true,
+          );
+        }
+
+        setState(() {
+          _selectedIndex = 0;
+          _refreshTick++;
+        });
+        if (mounted) {
+          final calLabel = _targetCalendarName ?? 'Google Calendar';
+          final suffix = (_syncGoogleCalendar && gcalWarning == null)
+              ? ' (+ $calLabel)'
+              : (gcalWarning != null ? ' [Calendar error: $gcalWarning]' : '');
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: const Color(0xFF1E222B),
+              content: Text(_s.t(
+                'Aufgabe gespeichert: ${parsed['titel']} (${parsed['person']}, ${parsed['uhrzeit']})$suffix',
+                'Task saved: ${parsed['titel']} (${parsed['person']}, ${parsed['uhrzeit']})$suffix',
+              )),
+            ),
+          );
+        }
+      } else if (intentType == 'termin') {
         final parsed = VoiceCommandParser.parseTermin(correctedText, _familyMembers, widget.meinName, isEn: _isEn);
         final inserted = await _supabase
             .from('familien_termine')
@@ -2409,7 +2668,6 @@ class _MainNavigationState extends State<MainNavigation> {
           familieCode: widget.familieCode,
           titel: parsedNote['titel']!,
           inhalt: parsedNote['inhalt']!,
-          kategorie: parsedNote['kategorie']!,
           autor: widget.meinName,
         );
         setState(() {
@@ -2508,14 +2766,14 @@ class _MainNavigationState extends State<MainNavigation> {
         child: Stack(
           children: [
             Padding(
-              padding: const EdgeInsets.only(bottom: 92),
+              padding: const EdgeInsets.only(bottom: 112),
               child: screens[_selectedIndex],
             ),
             if (_showVoiceOverlay)
               Positioned(
                 left: 16,
                 right: 16,
-                bottom: 96,
+                bottom: 112,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                   decoration: BoxDecoration(
@@ -2570,10 +2828,9 @@ class _MainNavigationState extends State<MainNavigation> {
       bottomNavigationBar: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          padding: const EdgeInsets.fromLTRB(18, 6, 18, 18),
           child: Row(
             children: [
-              // Losgelöster Mikrofon-Kreis links an der Seite
               GestureDetector(
                 onTap: _toggleMicrophoneTap,
                 onLongPressStart: (_) => _onMicHoldStart(),
@@ -2581,16 +2838,16 @@ class _MainNavigationState extends State<MainNavigation> {
                 onLongPressCancel: () => _onMicHoldEnd(),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 160),
-                  width: 60,
-                  height: 60,
+                  width: 58,
+                  height: 58,
                   decoration: BoxDecoration(
                     color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
                     shape: BoxShape.circle,
-                    boxShadow: [
+                    boxShadow: const [
                       BoxShadow(
-                        color: (_isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55)).withOpacity(0.42),
-                        blurRadius: 16,
-                        offset: const Offset(0, 6),
+                        color: Color(0x261E222B),
+                        blurRadius: 12,
+                        offset: Offset(0, 4),
                       ),
                     ],
                   ),
@@ -2599,24 +2856,23 @@ class _MainNavigationState extends State<MainNavigation> {
                         ? Icons.mic_rounded
                         : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
                     color: _isListening ? Colors.black87 : Colors.white,
-                    size: _isHoldingMic ? 30 : 26,
+                    size: _isHoldingMic ? 28 : 25,
                   ),
                 ),
               ),
-              const SizedBox(width: 12),
-              // Frei schwebende Navigationsleiste mit 3 Icons
+              const SizedBox(width: 14),
               Expanded(
                 child: Container(
-                  height: 64,
+                  height: 62,
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                   decoration: BoxDecoration(
                     color: const Color(0xFF1E222B),
-                    borderRadius: BorderRadius.circular(32),
+                    borderRadius: BorderRadius.circular(31),
                     boxShadow: const [
                       BoxShadow(
-                        color: Color(0x331E222B),
-                        blurRadius: 18,
-                        offset: Offset(0, 8),
+                        color: Color(0x261E222B),
+                        blurRadius: 14,
+                        offset: Offset(0, 5),
                       ),
                     ],
                   ),
@@ -2645,7 +2901,7 @@ class _MainNavigationState extends State<MainNavigation> {
         onTap: () => setState(() => _selectedIndex = index),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
           decoration: BoxDecoration(
             color: isSelected ? Colors.white.withOpacity(0.12) : Colors.transparent,
             borderRadius: BorderRadius.circular(24),
@@ -2657,7 +2913,7 @@ class _MainNavigationState extends State<MainNavigation> {
               Icon(
                 icon,
                 color: isSelected ? const Color(0xFFF3D078) : Colors.white60,
-                size: 21,
+                size: 20,
               ),
               const SizedBox(height: 2),
               Text(
@@ -2678,7 +2934,7 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 }
 
-// ==================== KALENDER SCREEN (MONAT AUSZIEHBAR, WOCHE & AGENDA, DE/EN) ====================
+// ==================== KALENDER SCREEN (TERMINE + AUFGABEN/ERINNERUNGEN, DE/EN) ====================
 class KalenderScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -2721,6 +2977,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
 
   List<Map<String, dynamic>> _rawPhoneEvents = [];
   List<Map<String, dynamic>> _rawCloudRows = [];
+  List<Map<String, dynamic>> _rawTaskRows = [];
   Set<int> _exportedSystemIds = {};
   late List<FamilyMember> _members;
 
@@ -2741,6 +2998,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
       _syncFamilyMembersFromCloud(),
       _loadPhoneCalendars(),
       _loadCloudTermine(),
+      _loadCloudTasks(),
     ]);
   }
 
@@ -2795,6 +3053,25 @@ class _KalenderScreenState extends State<KalenderScreen> {
       if (mounted) {
         setState(() {
           _rawCloudRows = List<Map<String, dynamic>>.from(data);
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _loadCloudTasks() async {
+    try {
+      final rangeStart = _dateOnly(_selectedDate).subtract(const Duration(days: 35));
+      final rangeEnd = _dateOnly(_selectedDate).add(const Duration(days: 65));
+
+      final tasks = await FamilyTasksStore.loadTasks(
+        familieCode: widget.familieCode,
+        startIso: _formatDateIso(rangeStart),
+        endIso: _formatDateIso(rangeEnd),
+      );
+
+      if (mounted) {
+        setState(() {
+          _rawTaskRows = tasks;
         });
       }
     } catch (_) {}
@@ -2866,6 +3143,32 @@ class _KalenderScreenState extends State<KalenderScreen> {
           'farbe': baseColor.withOpacity(0.18),
           'punkt': baseColor,
           'isCloud': true,
+          'isTask': false,
+          'erledigt': false,
+        });
+      }
+    }
+
+    for (final row in _rawTaskRows) {
+      if ((row['datum'] ?? '').toString() == targetIso) {
+        final person = (row['person'] ?? _s.t('Familie', 'Family')).toString();
+        final baseColor = _colorForPerson(person);
+        final rawTime = (row['uhrzeit'] ?? '').toString();
+        final displayTime = (rawTime.toLowerCase() == 'ganztägig' && _isEn)
+            ? 'All day'
+            : (rawTime.toLowerCase() == 'all day' && !_isEn ? 'Ganztägig' : rawTime);
+        final isDone = row['erledigt'] == true;
+        result.add({
+          'id': row['id'],
+          'titel': row['titel'] ?? '',
+          'person': person,
+          'zeit': '$displayTime • $person • ${_s.t('Erinnerung', 'Reminder')}',
+          'sortKey': rawTime,
+          'farbe': Colors.white,
+          'punkt': baseColor,
+          'isCloud': true,
+          'isTask': true,
+          'erledigt': isDone,
         });
       }
     }
@@ -2918,6 +3221,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
         'farbe': const Color(0xFFD9EDE4),
         'punkt': const Color(0xFF2E8B57),
         'isCloud': false,
+        'isTask': false,
+        'erledigt': false,
       });
     }
 
@@ -2928,6 +3233,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
   void _addTerminDialog() {
     final titelController = TextEditingController();
     final zeitController = TextEditingController(text: '17:00');
+    bool isTaskMode = false;
     String selectedPerson = widget.meinName;
     if (!_members.any((m) => m.name == selectedPerson) && _members.isNotEmpty) {
       selectedPerson = _members.first.name;
@@ -2938,45 +3244,117 @@ class _KalenderScreenState extends State<KalenderScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           backgroundColor: const Color(0xFFF6F4EE),
-          title: Text(_s.t(
-            'Termin am ${_s.formatDayMonth(_selectedDate)}',
-            'Event on ${_s.formatDayMonth(_selectedDate)}',
-          )),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: titelController,
-                decoration: InputDecoration(hintText: _s.t('Titel (z. B. Kinderarzt)', 'Title (e.g. Pediatrician)')),
-              ),
-              TextField(
-                controller: zeitController,
-                decoration: InputDecoration(hintText: _s.t('Uhrzeit (z. B. 17:00)', 'Time (e.g. 17:00)')),
-              ),
-              if (_members.isNotEmpty) ...[
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            isTaskMode
+                ? _s.t('Aufgabe am ${_s.formatDayMonth(_selectedDate)}', 'Task on ${_s.formatDayMonth(_selectedDate)}')
+                : _s.t('Termin am ${_s.formatDayMonth(_selectedDate)}', 'Event on ${_s.formatDayMonth(_selectedDate)}'),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(14)),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: GestureDetector(
+                          onTap: () {
+                            setDialogState(() {
+                              isTaskMode = false;
+                              if (zeitController.text == '08:00') zeitController.text = '17:00';
+                            });
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            decoration: BoxDecoration(
+                              color: !isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              _s.t('Termin', 'Event'),
+                              style: TextStyle(fontWeight: !isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: GestureDetector(
+                          onTap: () {
+                            setDialogState(() {
+                              isTaskMode = true;
+                              if (zeitController.text == '17:00') zeitController.text = '08:00';
+                            });
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            decoration: BoxDecoration(
+                              color: isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              _s.t('Aufgabe / Erinnerung', 'Task / Reminder'),
+                              style: TextStyle(fontWeight: isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 const SizedBox(height: 12),
-                Text(
-                  _s.t('Für wen?', 'For whom?'),
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54),
+                TextField(
+                  controller: titelController,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(
+                    hintText: isTaskMode
+                        ? _s.t('z. B. Werkstatt anrufen', 'e.g. Call repair shop')
+                        : _s.t('Titel (z. B. Kinderarzt)', 'Title (e.g. Pediatrician)'),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
                 ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: _members.map((m) {
-                    final active = selectedPerson == m.name;
-                    return ChoiceChip(
-                      avatar: CircleAvatar(backgroundColor: m.color, radius: 6),
-                      label: Text(m.name),
-                      selected: active,
-                      selectedColor: m.color.withOpacity(0.25),
-                      onSelected: (_) => setDialogState(() => selectedPerson = m.name),
-                    );
-                  }).toList(),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: zeitController,
+                  decoration: InputDecoration(
+                    hintText: _s.t('Uhrzeit (z. B. 08:00)', 'Time (e.g. 08:00)'),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
                 ),
+                if (_members.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _s.t('Für wen?', 'For whom?'),
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _members.map((m) {
+                      final active = selectedPerson == m.name;
+                      return ChoiceChip(
+                        avatar: CircleAvatar(backgroundColor: m.color, radius: 6),
+                        label: Text(m.name),
+                        selected: active,
+                        selectedColor: m.color.withOpacity(0.25),
+                        onSelected: (_) => setDialogState(() => selectedPerson = m.name),
+                      );
+                    }).toList(),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: Text(_s.t('Abbrechen', 'Cancel'))),
@@ -2991,28 +3369,41 @@ class _KalenderScreenState extends State<KalenderScreen> {
                       ? _s.t('Ganztägig', 'All day')
                       : zeitController.text.trim();
 
-                  final inserted = await _supabase
-                      .from('familien_termine')
-                      .insert({
-                        'familie_code': widget.familieCode,
-                        'titel': titel,
-                        'datum': datumIso,
-                        'uhrzeit': uhrzeit,
-                        'person': selectedPerson,
-                      })
-                      .select()
-                      .maybeSingle();
+                  dynamic createdId;
+                  if (isTaskMode) {
+                    createdId = await FamilyTasksStore.addTask(
+                      familieCode: widget.familieCode,
+                      titel: titel,
+                      datumIso: datumIso,
+                      uhrzeit: uhrzeit,
+                      person: selectedPerson,
+                    );
+                  } else {
+                    final inserted = await _supabase
+                        .from('familien_termine')
+                        .insert({
+                          'familie_code': widget.familieCode,
+                          'titel': titel,
+                          'datum': datumIso,
+                          'uhrzeit': uhrzeit,
+                          'person': selectedPerson,
+                        })
+                        .select()
+                        .maybeSingle();
+                    createdId = inserted?['id'];
+                  }
 
                   String? gcalErr;
                   if (widget.syncGoogleCalendar) {
                     gcalErr = await SystemCalendarHelper.exportTerminToGoogleCalendar(
-                      cloudId: inserted?['id'],
+                      cloudId: createdId,
                       titel: titel,
                       datumIso: datumIso,
                       uhrzeit: uhrzeit,
                       person: selectedPerson,
                       targetCalendarId: widget.targetCalendarId,
                       isEn: _isEn,
+                      isTask: isTaskMode,
                     );
                   }
                   await _refreshAll();
@@ -3023,7 +3414,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                         backgroundColor: gcalErr == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
                         content: Text(
                           gcalErr == null
-                              ? _s.t('Termin gespeichert & in „$calLabel“ eingetragen!', 'Event saved & added to "$calLabel"!')
+                              ? _s.t('Gespeichert & in „$calLabel“ eingetragen!', 'Saved & added to "$calLabel"!')
                               : _s.t('Kalender-Export fehlgeschlagen: $gcalErr', 'Calendar export failed: $gcalErr'),
                         ),
                       ),
@@ -3031,7 +3422,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   }
                 }
               },
-              child: Text(_s.t('Für alle speichern', 'Save for family'), style: const TextStyle(color: Colors.black87)),
+              child: Text(_s.t('Speichern', 'Save'), style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold)),
             ),
           ],
         ),
@@ -3040,19 +3431,53 @@ class _KalenderScreenState extends State<KalenderScreen> {
   }
 
   Widget _buildEventCard(Map<String, dynamic> item) {
+    final bool isTask = item['isTask'] == true;
+    final bool isDone = item['erledigt'] == true;
+    final Color accentColor = item['punkt'] as Color;
+
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(color: item['farbe'], borderRadius: BorderRadius.circular(16)),
+      decoration: BoxDecoration(
+        color: item['farbe'],
+        borderRadius: BorderRadius.circular(16),
+        border: isTask ? Border(left: BorderSide(color: accentColor, width: 4)) : null,
+      ),
       child: Row(
         children: [
-          Container(width: 9, height: 9, decoration: BoxDecoration(color: item['punkt'], shape: BoxShape.circle)),
+          if (isTask)
+            GestureDetector(
+              onTap: () async {
+                final nextDone = !isDone;
+                setState(() => item['erledigt'] = nextDone);
+                await FamilyTasksStore.toggleTask(
+                  familieCode: widget.familieCode,
+                  id: item['id'],
+                  erledigt: nextDone,
+                );
+              },
+              child: Icon(
+                isDone ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
+                size: 21,
+                color: isDone ? Colors.black38 : accentColor,
+              ),
+            )
+          else
+            Container(width: 9, height: 9, decoration: BoxDecoration(color: accentColor, shape: BoxShape.circle)),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(item['titel'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                Text(
+                  item['titel'],
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                    decoration: isDone ? TextDecoration.lineThrough : null,
+                    color: isDone ? Colors.black38 : Colors.black87,
+                  ),
+                ),
                 Text(item['zeit'], style: const TextStyle(fontSize: 12, color: Colors.black54)),
               ],
             ),
@@ -3062,7 +3487,11 @@ class _KalenderScreenState extends State<KalenderScreen> {
               icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
               onPressed: () async {
                 final id = item['id'];
-                await _supabase.from('familien_termine').delete().eq('id', id);
+                if (isTask) {
+                  await FamilyTasksStore.deleteTask(familieCode: widget.familieCode, id: id);
+                } else {
+                  await _supabase.from('familien_termine').delete().eq('id', id);
+                }
                 await SystemCalendarHelper.deleteExportedTermin(id);
                 await _refreshAll();
               },
@@ -3420,8 +3849,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
               children: [
                 Text(
                   _s.t(
-                    'TERMINE AM ${_s.formatDayMonthYear(_selectedDate)}',
-                    'EVENTS ON ${_s.formatDayMonthYear(_selectedDate)}',
+                    'EINTRÄGE AM ${_s.formatDayMonthYear(_selectedDate)}',
+                    'ENTRIES ON ${_s.formatDayMonthYear(_selectedDate)}',
                   ),
                   style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
                 ),
@@ -3437,11 +3866,12 @@ class _KalenderScreenState extends State<KalenderScreen> {
                   : tagesTermine.isEmpty
                       ? Center(
                           child: Text(
-                            _s.t('Keine Termine an diesem Tag.', 'No events on this day.'),
+                            _s.t('Keine Termine oder Aufgaben an diesem Tag.', 'No events or tasks on this day.'),
                             style: const TextStyle(color: Colors.black45, fontSize: 13),
                           ),
                         )
                       : ListView.builder(
+                          padding: const EdgeInsets.only(bottom: 64),
                           itemCount: tagesTermine.length,
                           itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
                         ),
@@ -3783,7 +4213,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
               ),
             ),
             Text(
-              _s.t('ALLE TERMINE DIESER WOCHE', 'ALL EVENTS THIS WEEK'),
+              _s.t('ALLE EINTRÄGE DIESER WOCHE', 'ALL ENTRIES THIS WEEK'),
               style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
             ),
             const SizedBox(height: 8),
@@ -3791,11 +4221,12 @@ class _KalenderScreenState extends State<KalenderScreen> {
               child: daysWithEvents.isEmpty
                   ? Center(
                       child: Text(
-                        _s.t('Keine Termine in dieser Woche.', 'No events this week.'),
+                        _s.t('Keine Termine oder Aufgaben in dieser Woche.', 'No events or tasks this week.'),
                         style: const TextStyle(color: Colors.black45, fontSize: 13),
                       ),
                     )
                   : ListView.builder(
+                      padding: const EdgeInsets.only(bottom: 64),
                       itemCount: daysWithEvents.length,
                       itemBuilder: (context, idx) {
                         final day = daysWithEvents[idx];
@@ -3862,14 +4293,15 @@ class _KalenderScreenState extends State<KalenderScreen> {
               ? Center(
                   child: Text(
                     _s.t(
-                      'Keine anstehenden Termine in den nächsten 30 Tagen.',
-                      'No upcoming events in the next 30 days.',
+                      'Keine anstehenden Einträge in den nächsten 30 Tagen.',
+                      'No upcoming entries in the next 30 days.',
                     ),
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: Colors.black45, fontSize: 13),
                   ),
                 )
               : ListView.builder(
+                  padding: const EdgeInsets.only(bottom: 64),
                   itemCount: upcomingDays.length,
                   itemBuilder: (context, idx) {
                     final day = upcomingDays[idx];
@@ -4005,12 +4437,25 @@ class _KalenderScreenState extends State<KalenderScreen> {
         ),
         Positioned(
           right: 20,
-          bottom: 16,
-          child: FloatingActionButton(
-            backgroundColor: const Color(0xFFF3D078),
-            shape: const CircleBorder(),
-            onPressed: _addTerminDialog,
-            child: const Icon(Icons.add, color: Colors.black87),
+          bottom: 20,
+          child: GestureDetector(
+            onTap: _addTerminDialog,
+            child: Container(
+              width: 42,
+              height: 42,
+              decoration: const BoxDecoration(
+                color: Color(0xFFF3D078),
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x221E222B),
+                    blurRadius: 8,
+                    offset: Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: const Icon(Icons.add, size: 22, color: Colors.black87),
+            ),
           ),
         ),
       ],
@@ -4042,7 +4487,7 @@ class EinkaufScreen extends StatefulWidget {
 class _EinkaufScreenState extends State<EinkaufScreen> {
   final TextEditingController _itemController = TextEditingController();
   final _supabase = Supabase.instance.client;
-  String _selectedKategorieDb = 'Alle'; // Intern immer DB-Schlüssel: 'Alle', 'Supermarkt', 'Drogerie', 'Bäcker'
+  String _selectedKategorieDb = 'Alle';
   List<Map<String, dynamic>> _items = [];
   bool _isLoading = true;
   bool _isSaving = false;
@@ -4157,7 +4602,7 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
     final openCount = _items.where((i) => i['erledigt'] == false).length;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -4305,6 +4750,7 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
                               ),
                       ),
           ),
+          const SizedBox(height: 6),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
             decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18)),
@@ -4339,7 +4785,6 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
   }
 }
 
-
 // ==================== FAMILIEN-NOTIZEN SPEICHER (CLOUD + LOKALER FALLBACK) ====================
 class FamilyNotesStore {
   static String _cacheKey(String familieCode) => 'family_notes_cache_v1_$familieCode';
@@ -4372,7 +4817,6 @@ class FamilyNotesStore {
     required String familieCode,
     required String titel,
     required String inhalt,
-    required String kategorie,
     required String autor,
   }) async {
     final prefs = await SharedPreferences.getInstance();
@@ -4381,7 +4825,6 @@ class FamilyNotesStore {
       'familie_code': familieCode,
       'titel': titel,
       'inhalt': inhalt,
-      'kategorie': kategorie,
       'autor': autor,
       'erstellt_am': nowIso,
     };
@@ -4389,7 +4832,6 @@ class FamilyNotesStore {
     try {
       await Supabase.instance.client.from('familien_notizen').insert(newEntry);
     } catch (_) {
-      // Lokaler Fallback, falls Tabelle familien_notizen in Supabase noch nicht angelegt wurde
       final current = await loadNotes(familieCode);
       newEntry['id'] = 'local_${DateTime.now().millisecondsSinceEpoch}';
       current.insert(0, newEntry);
@@ -4402,14 +4844,12 @@ class FamilyNotesStore {
     required dynamic id,
     required String titel,
     required String inhalt,
-    required String kategorie,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     try {
       await Supabase.instance.client.from('familien_notizen').update({
         'titel': titel,
         'inhalt': inhalt,
-        'kategorie': kategorie,
       }).eq('id', id);
     } catch (_) {
       final current = await loadNotes(familieCode);
@@ -4417,7 +4857,6 @@ class FamilyNotesStore {
         if ('${n['id']}' == '$id') {
           n['titel'] = titel;
           n['inhalt'] = inhalt;
-          n['kategorie'] = kategorie;
         }
       }
       await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
@@ -4438,7 +4877,7 @@ class FamilyNotesStore {
   }
 }
 
-// ==================== NOTIZEN SCREEN (FILME, URLAUB, BASTELN & MEHR) ====================
+// ==================== NOTIZEN SCREEN (OHNE KATEGORIEN) ====================
 class NotizenScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -4460,57 +4899,11 @@ class NotizenScreen extends StatefulWidget {
 }
 
 class _NotizenScreenState extends State<NotizenScreen> {
-  String _selectedKategorieDb = 'Alle';
   List<Map<String, dynamic>> _notes = [];
   bool _isLoading = true;
 
   bool get _isEn => widget.lang == 'en';
   AppStrings get _s => AppStrings(_isEn);
-
-  static const List<String> _kategorienDb = ['Alle', 'Filme', 'Urlaub', 'Basteln', 'Allgemein'];
-
-  String _katDisplay(String dbKey) {
-    switch (dbKey) {
-      case 'Alle':
-        return _s.t('Alle', 'All');
-      case 'Filme':
-        return _s.t('Familienfilme', 'Family Movies');
-      case 'Urlaub':
-        return _s.t('Urlaubsideen', 'Vacation Ideas');
-      case 'Basteln':
-        return _s.t('Bastelideen', 'Craft Ideas');
-      case 'Allgemein':
-        return _s.t('Allgemein', 'General');
-      default:
-        return dbKey;
-    }
-  }
-
-  Color _katColor(String dbKey) {
-    switch (dbKey) {
-      case 'Filme':
-        return const Color(0xFFE56B55);
-      case 'Urlaub':
-        return const Color(0xFF2E8B57);
-      case 'Basteln':
-        return const Color(0xFFE5A93C);
-      default:
-        return const Color(0xFF3B82F6);
-    }
-  }
-
-  IconData _katIcon(String dbKey) {
-    switch (dbKey) {
-      case 'Filme':
-        return Icons.movie_outlined;
-      case 'Urlaub':
-        return Icons.flight_takeoff_rounded;
-      case 'Basteln':
-        return Icons.palette_outlined;
-      default:
-        return Icons.sticky_note_2_outlined;
-    }
-  }
 
   @override
   void initState() {
@@ -4533,132 +4926,93 @@ class _NotizenScreenState extends State<NotizenScreen> {
     final isEdit = existing != null;
     final titelCtrl = TextEditingController(text: existing?['titel']?.toString() ?? '');
     final inhaltCtrl = TextEditingController(text: existing?['inhalt']?.toString() ?? '');
-    String chosenKat = (existing?['kategorie']?.toString() ??
-            (_selectedKategorieDb == 'Alle' ? 'Allgemein' : _selectedKategorieDb))
-        .trim();
-    if (!_kategorienDb.contains(chosenKat) || chosenKat == 'Alle') {
-      chosenKat = 'Allgemein';
-    }
 
     showDialog(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFFF6F4EE),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-          title: Text(
-            isEdit
-                ? _s.t('Notiz bearbeiten', 'Edit Note')
-                : _s.t('Neue Familiennotiz', 'New Family Note'),
-            style: const TextStyle(fontWeight: FontWeight.w800),
-          ),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _s.t('KATEGORIE', 'CATEGORY'),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: ['Filme', 'Urlaub', 'Basteln', 'Allgemein'].map((kat) {
-                      final active = chosenKat == kat;
-                      final col = _katColor(kat);
-                      return ChoiceChip(
-                        avatar: Icon(_katIcon(kat), size: 15, color: active ? Colors.white : col),
-                        label: Text(
-                          _katDisplay(kat),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: active ? Colors.white : Colors.black87,
-                          ),
-                        ),
-                        selected: active,
-                        selectedColor: col,
-                        backgroundColor: Colors.white,
-                        onSelected: (_) => setDialogState(() => chosenKat = kat),
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: titelCtrl,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: InputDecoration(
-                      labelText: _s.t('Titel (z. B. Familienfilme)', 'Title (e.g. Family Movies)'),
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: inhaltCtrl,
-                    minLines: 4,
-                    maxLines: 8,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: InputDecoration(
-                      labelText: _s.t('Ideen, Filme oder Punkte...', 'Ideas, movies, or items...'),
-                      alignLabelWithHint: true,
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFF3D078),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-              onPressed: () async {
-                final t = titelCtrl.text.trim();
-                final c = inhaltCtrl.text.trim();
-                if (t.isEmpty && c.isEmpty) return;
-                Navigator.pop(ctx);
-
-                final finalTitle = t.isEmpty ? _katDisplay(chosenKat) : t;
-                if (isEdit) {
-                  await FamilyNotesStore.updateNote(
-                    familieCode: widget.familieCode,
-                    id: existing['id'],
-                    titel: finalTitle,
-                    inhalt: c,
-                    kategorie: chosenKat,
-                  );
-                } else {
-                  await FamilyNotesStore.addNote(
-                    familieCode: widget.familieCode,
-                    titel: finalTitle,
-                    inhalt: c,
-                    kategorie: chosenKat,
-                    autor: widget.meinName,
-                  );
-                }
-                await _fetchNotes();
-              },
-              child: Text(
-                _s.t('Speichern', 'Save'),
-                style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ],
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFFF6F4EE),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+        title: Text(
+          isEdit
+              ? _s.t('Notiz bearbeiten', 'Edit Note')
+              : _s.t('Neue Familiennotiz', 'New Family Note'),
+          style: const TextStyle(fontWeight: FontWeight.w800),
         ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: titelCtrl,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(
+                    labelText: _s.t('Titel (z. B. Familienfilme)', 'Title (e.g. Family Movies)'),
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: inhaltCtrl,
+                  minLines: 4,
+                  maxLines: 8,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(
+                    labelText: _s.t('Ideen, Filme oder Punkte...', 'Ideas, movies, or items...'),
+                    alignLabelWithHint: true,
+                    filled: true,
+                    fillColor: Colors.white,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFF3D078),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: () async {
+              final t = titelCtrl.text.trim();
+              final c = inhaltCtrl.text.trim();
+              if (t.isEmpty && c.isEmpty) return;
+              Navigator.pop(ctx);
+
+              final finalTitle = t.isEmpty ? _s.t('Notiz', 'Note') : t;
+              if (isEdit) {
+                await FamilyNotesStore.updateNote(
+                  familieCode: widget.familieCode,
+                  id: existing['id'],
+                  titel: finalTitle,
+                  inhalt: c,
+                );
+              } else {
+                await FamilyNotesStore.addNote(
+                  familieCode: widget.familieCode,
+                  titel: finalTitle,
+                  inhalt: c,
+                  autor: widget.meinName,
+                );
+              }
+              await _fetchNotes();
+            },
+            child: Text(
+              _s.t('Speichern', 'Save'),
+              style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -4675,10 +5029,6 @@ class _NotizenScreenState extends State<NotizenScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final filtered = _selectedKategorieDb == 'Alle'
-        ? _notes
-        : _notes.where((n) => (n['kategorie'] ?? 'Allgemein') == _selectedKategorieDb).toList();
-
     return Stack(
       children: [
         Padding(
@@ -4734,40 +5084,20 @@ class _NotizenScreenState extends State<NotizenScreen> {
                 style: const TextStyle(color: Colors.black54, fontSize: 13),
               ),
               const SizedBox(height: 14),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: _kategorienDb.map((katDb) {
-                    final active = _selectedKategorieDb == katDb;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(_katDisplay(katDb)),
-                        selected: active,
-                        selectedColor: const Color(0xFFE5DFD3),
-                        backgroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                        onSelected: (_) => setState(() => _selectedKategorieDb = katDb),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-              const SizedBox(height: 14),
               Expanded(
                 child: _isLoading
                     ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
                     : RefreshIndicator(
                         onRefresh: _fetchNotes,
-                        child: filtered.isEmpty
+                        child: _notes.isEmpty
                             ? ListView(
                                 children: [
-                                  const SizedBox(height: 100),
+                                  const SizedBox(height: 110),
                                   Center(
                                     child: Text(
                                       _s.t(
-                                        'Noch keine Notizen vorhanden.\nTippe unten rechts auf +, um z. B. „Familienfilme“,\n„Urlaubsideen“ oder „Bastelideen“ anzulegen!',
-                                        'No notes yet.\nTap + below to add ideas like "Family Movies",\n"Vacation Ideas", or "Craft Ideas"!',
+                                        'Noch keine Notizen vorhanden.\nTippe unten rechts auf +, um eine neue Notiz anzulegen!',
+                                        'No notes yet.\nTap + below to create a new note!',
                                       ),
                                       textAlign: TextAlign.center,
                                       style: const TextStyle(color: Colors.black45, height: 1.4),
@@ -4777,11 +5107,9 @@ class _NotizenScreenState extends State<NotizenScreen> {
                               )
                             : ListView.builder(
                                 padding: const EdgeInsets.only(bottom: 72),
-                                itemCount: filtered.length,
+                                itemCount: _notes.length,
                                 itemBuilder: (context, index) {
-                                  final note = filtered[index];
-                                  final kat = (note['kategorie'] ?? 'Allgemein').toString();
-                                  final katCol = _katColor(kat);
+                                  final note = _notes[index];
                                   final titel = (note['titel'] ?? '').toString();
                                   final inhalt = (note['inhalt'] ?? '').toString();
                                   final autor = (note['autor'] ?? '').toString();
@@ -4794,8 +5122,8 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                       decoration: BoxDecoration(
                                         color: Colors.white,
                                         borderRadius: BorderRadius.circular(18),
-                                        border: Border(
-                                          left: BorderSide(color: katCol, width: 4),
+                                        border: const Border(
+                                          left: BorderSide(color: Color(0xFFF3D078), width: 4),
                                         ),
                                       ),
                                       child: Column(
@@ -4803,29 +5131,16 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                         children: [
                                           Row(
                                             children: [
-                                              Container(
-                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                                decoration: BoxDecoration(
-                                                  color: katCol.withOpacity(0.14),
-                                                  borderRadius: BorderRadius.circular(10),
-                                                ),
-                                                child: Row(
-                                                  mainAxisSize: MainAxisSize.min,
-                                                  children: [
-                                                    Icon(_katIcon(kat), size: 13, color: katCol),
-                                                    const SizedBox(width: 4),
-                                                    Text(
-                                                      _katDisplay(kat),
-                                                      style: TextStyle(
-                                                        fontSize: 11,
-                                                        fontWeight: FontWeight.w700,
-                                                        color: katCol,
-                                                      ),
-                                                    ),
-                                                  ],
+                                              Expanded(
+                                                child: Text(
+                                                  titel,
+                                                  style: const TextStyle(
+                                                    fontSize: 16,
+                                                    fontWeight: FontWeight.w800,
+                                                    color: Color(0xFF1E222B),
+                                                  ),
                                                 ),
                                               ),
-                                              const Spacer(),
                                               if (autor.isNotEmpty)
                                                 Text(
                                                   autor,
@@ -4840,15 +5155,6 @@ class _NotizenScreenState extends State<NotizenScreen> {
                                                 ),
                                               ),
                                             ],
-                                          ),
-                                          const SizedBox(height: 8),
-                                          Text(
-                                            titel,
-                                            style: const TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w800,
-                                              color: Color(0xFF1E222B),
-                                            ),
                                           ),
                                           if (inhalt.isNotEmpty) ...[
                                             const SizedBox(height: 6),
@@ -4874,12 +5180,25 @@ class _NotizenScreenState extends State<NotizenScreen> {
         ),
         Positioned(
           right: 20,
-          bottom: 12,
-          child: FloatingActionButton(
-            backgroundColor: const Color(0xFFF3D078),
-            shape: const CircleBorder(),
-            onPressed: () => _openNoteEditor(),
-            child: const Icon(Icons.add, color: Colors.black87),
+          bottom: 20,
+          child: GestureDetector(
+            onTap: () => _openNoteEditor(),
+            child: Container(
+              width: 42,
+              height: 42,
+              decoration: const BoxDecoration(
+                color: Color(0xFFF3D078),
+                shape: BoxShape.circle,
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x221E222B),
+                    blurRadius: 8,
+                    offset: Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: const Icon(Icons.add, size: 22, color: Colors.black87),
+            ),
           ),
         ),
       ],
