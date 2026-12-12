@@ -1425,6 +1425,7 @@ class VoiceCommandParser {
     required List<FamilyMember> familyMembers,
     required String defaultPerson,
     required List<Map<String, dynamic>> existingNotes,
+    required List<Map<String, dynamic>> existingEvents,
     required bool isEn,
   }) async {
     final now = DateTime.now();
@@ -1451,6 +1452,16 @@ class VoiceCommandParser {
             };
           }).toList());
 
+    final existingEventsSummary = existingEvents.isEmpty
+        ? '[]'
+        : jsonEncode(existingEvents.map((e) => {
+              'id': '${e['id']}',
+              'titel': (e['titel'] ?? '').toString(),
+              'datum': (e['datum'] ?? '').toString(),
+              'uhrzeit': (e['uhrzeit'] ?? '').toString(),
+              'person': (e['person'] ?? '').toString(),
+            }).toList());
+
     final prompt = '''
 You are a smart, careful family assistant. Think step-by-step before producing the structured JSON so dates, times, names, shopping quantities, and existing notes are matched accurately.
 
@@ -1460,17 +1471,32 @@ Context:
 - Speaker: $defaultPerson
 - App Language: ${isEn ? 'English' : 'German'}
 - Family members: [$memberNames]
+- Existing family events: $existingEventsSummary
 - Existing family notes: $existingNotesSummary
 
 Speech transcript: "$rawText"
 
 RULES & REASONING STEPS:
 1. **Family Name Correction**: Speech-to-text often misspells family names. Always map similar-sounding names to [$memberNames] (fallback: "$defaultPerson").
-2. **Calendar Events ("termine")**:
-   - Appointments, outings, doctor visits, birthdays, sports, school events.
-   - Resolve relative dates ("morgen", "übermorgen", "nächsten Freitag", "am 15.", "in zwei Wochen") accurately relative to Today ($todayStr) as YYYY-MM-DD.
-   - "uhrzeit": 24h HH:MM (e.g. "halb 4 nachmittags" -> "15:30", "8 Uhr früh" -> "08:00") or "$allDayStr" if no time is mentioned.
-   - "titel": Natural German/English spelling with proper spaces between every word (e.g., "Plätzchen backen bei Oma", NEVER concatenated like "PlätzchenbackenbeiOma"). Even if the transcript misses spaces, restore proper word spacing.
+2. **Calendar Events ("termine") — CRITICAL: Check Existing Events for Updates/Rescheduling First!**:
+   - Look at `Existing family events` above ($existingEventsSummary).
+   - If the user wants to **change, move, reschedule, or adjust** an existing event — e.g. "Wir gehen doch erst um 16 Uhr zum Plätzchen backen, pass den Termin bitte an" or "Verschiebe den Kinderarzt-Termin auf morgen 10 Uhr" — find the matching event in `Existing family events` and set:
+     - `"action": "update"`
+     - `"target_event_id"`: the exact `"id"` from `Existing family events`
+     - `"titel"`: keep the existing event's title (with proper spaces) unless the user explicitly renamed it
+     - `"datum"`: updated YYYY-MM-DD (keep the existing event's `"datum"` if the user only changed the time or person!)
+     - `"uhrzeit"`: updated 24h HH:MM (keep the existing event's `"uhrzeit"` if the user only changed the date or person!)
+     - `"person"`: updated family member (keep the existing event's `"person"` if the user didn't ask to reassign it!)
+   - If the user explicitly asks to **delete or cancel** an existing event (e.g. "Lösche den Termin Plätzchen backen", "Sag den Kinderarzt-Termin ab"):
+     - `"action": "delete"`
+     - `"target_event_id"`: the exact `"id"` from `Existing family events`
+     - `"titel"`, `"datum"`, `"uhrzeit"`, `"person"`: copy from the matched existing event
+   - If the user wants to **create a brand-new** appointment, outing, doctor visit, birthday, sports, or school event:
+     - `"action": "create"`
+     - `"target_event_id"`: ""
+     - Resolve relative dates ("morgen", "übermorgen", "nächsten Freitag", "am 15.", "in zwei Wochen") accurately relative to Today ($todayStr) as YYYY-MM-DD.
+     - "uhrzeit": 24h HH:MM (e.g. "halb 4 nachmittags" -> "15:30", "8 Uhr früh" -> "08:00") or "$allDayStr" if no time is mentioned.
+     - "titel": Natural German/English spelling with proper spaces between every word (e.g., "Plätzchen backen bei Oma", NEVER concatenated like "PlätzchenbackenbeiOma"). Even if the transcript misses spaces, restore proper word spacing.
 3. **Calendar Tasks / Reminders ("aufgaben")**:
    - Personal or family reminders / to-dos tied to a day/time (e.g. "Erinnere mich morgen früh um 8 daran, die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow YYYY-MM-DD, uhrzeit: "08:00").
    - Always use proper spaces between words in "titel".
@@ -1509,12 +1535,17 @@ RULES & REASONING STEPS:
           'items': {
             'type': 'OBJECT',
             'properties': {
+              'action': {
+                'type': 'STRING',
+                'enum': ['create', 'update', 'delete'],
+              },
+              'target_event_id': {'type': 'STRING'},
               'titel': {'type': 'STRING'},
               'datum': {'type': 'STRING'},
               'uhrzeit': {'type': 'STRING'},
               'person': {'type': 'STRING'},
             },
-            'required': ['titel', 'datum', 'uhrzeit', 'person'],
+            'required': ['action', 'target_event_id', 'titel', 'datum', 'uhrzeit', 'person'],
           },
         },
         'aufgaben': {
@@ -2721,6 +2752,20 @@ class _MainNavigationState extends State<MainNavigation> {
       });
 
       final existingNotes = await FamilyNotesStore.loadNotes(widget.familieCode);
+      List<Map<String, dynamic>> existingEvents = [];
+      try {
+        final now = DateTime.now();
+        final startIso = '${now.subtract(const Duration(days: 7)).year}-${now.subtract(const Duration(days: 7)).month.toString().padLeft(2, '0')}-${now.subtract(const Duration(days: 7)).day.toString().padLeft(2, '0')}';
+        final endDate = now.add(const Duration(days: 90));
+        final endIso = '${endDate.year}-${endDate.month.toString().padLeft(2, '0')}-${endDate.day.toString().padLeft(2, '0')}';
+        final evRows = await _supabase
+            .from('familien_termine')
+            .select()
+            .eq('familie_code', widget.familieCode)
+            .gte('datum', startIso)
+            .lte('datum', endIso);
+        existingEvents = List<Map<String, dynamic>>.from(evRows);
+      } catch (_) {}
 
       final aiResult = await VoiceCommandParser.parseWithGemini(
         rawText: spacedText,
@@ -2729,6 +2774,7 @@ class _MainNavigationState extends State<MainNavigation> {
         familyMembers: _familyMembers,
         defaultPerson: widget.meinName,
         existingNotes: existingNotes,
+        existingEvents: existingEvents,
         isEn: _isEn,
       );
 
@@ -2750,19 +2796,81 @@ class _MainNavigationState extends State<MainNavigation> {
 
             for (final t in termine) {
               final map = Map<String, dynamic>.from(t as Map);
+              final action = (map['action'] ?? 'create').toString().trim();
+              final targetEventId = (map['target_event_id'] ?? '').toString().trim();
               final titel = VoiceCommandParser.ensureWordSpacing(
                 VoiceCommandParser.normalizeFamilyNamesInText(
                   (map['titel'] ?? _s.t('Familientermin', 'Family Event')).toString(),
                   _familyMembers,
                 ),
               );
-              final datum = (map['datum'] ?? '').toString();
-              final uhrzeit = (map['uhrzeit'] ?? _s.t('Ganztägig', 'All day')).toString();
+              final datum = (map['datum'] ?? '').toString().trim();
+              final uhrzeit = (map['uhrzeit'] ?? _s.t('Ganztägig', 'All day')).toString().trim();
               final person = (map['person'] ?? widget.meinName).toString().trim().isEmpty
                   ? widget.meinName
                   : map['person'].toString().trim();
 
-              if (datum.isNotEmpty) {
+              Map<String, dynamic>? matchedEvent;
+              if ((action == 'update' || action == 'delete') && existingEvents.isNotEmpty) {
+                if (targetEventId.isNotEmpty) {
+                  for (final ex in existingEvents) {
+                    if ('${ex['id']}' == targetEventId) {
+                      matchedEvent = ex;
+                      break;
+                    }
+                  }
+                }
+                if (matchedEvent == null && titel.isNotEmpty) {
+                  final lowerTitle = titel.toLowerCase();
+                  for (final ex in existingEvents) {
+                    final exTitle = (ex['titel'] ?? '').toString().trim().toLowerCase();
+                    if (exTitle == lowerTitle ||
+                        exTitle.contains(lowerTitle) ||
+                        lowerTitle.contains(exTitle)) {
+                      matchedEvent = ex;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              if (action == 'delete' && matchedEvent != null) {
+                final evId = matchedEvent['id'];
+                await _supabase.from('familien_termine').delete().eq('id', evId);
+                if (_syncGoogleCalendar) {
+                  await SystemCalendarHelper.deleteExportedTermin(evId);
+                }
+                final delTitle = (matchedEvent['titel'] ?? titel).toString();
+                summaryParts.add('${_s.t('Termin gelöscht', 'Event deleted')}: $delTitle');
+              } else if (action == 'update' && matchedEvent != null) {
+                final evId = matchedEvent['id'];
+                final updatedTitel = titel.isNotEmpty ? titel : (matchedEvent['titel'] ?? '').toString();
+                final updatedDatum = datum.isNotEmpty ? datum : (matchedEvent['datum'] ?? '').toString();
+                final updatedUhrzeit = uhrzeit.isNotEmpty ? uhrzeit : (matchedEvent['uhrzeit'] ?? '').toString();
+                final updatedPerson = person.isNotEmpty ? person : (matchedEvent['person'] ?? widget.meinName).toString();
+
+                await _supabase.from('familien_termine').update({
+                  'titel': updatedTitel,
+                  'datum': updatedDatum,
+                  'uhrzeit': updatedUhrzeit,
+                  'person': updatedPerson,
+                }).eq('id', evId);
+
+                if (_syncGoogleCalendar) {
+                  await SystemCalendarHelper.deleteExportedTermin(evId);
+                  gcalWarning = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                    cloudId: evId,
+                    titel: updatedTitel,
+                    datumIso: updatedDatum,
+                    uhrzeit: updatedUhrzeit,
+                    person: updatedPerson,
+                    targetCalendarId: _targetCalendarId,
+                    isEn: _isEn,
+                  );
+                }
+
+                summaryParts.add('${_s.t('Termin angepasst', 'Event updated')}: $updatedTitel ($updatedPerson, $updatedUhrzeit)');
+              } else if (datum.isNotEmpty) {
                 final inserted = await _supabase
                     .from('familien_termine')
                     .insert({
@@ -2863,6 +2971,7 @@ class _MainNavigationState extends State<MainNavigation> {
             }
 
             final List<String> noteTitles = [];
+            String? noteCloudError;
             for (final n in notizen) {
               final map = Map<String, dynamic>.from(n as Map);
               final action = (map['action'] ?? 'create').toString().trim();
@@ -2898,12 +3007,13 @@ class _MainNavigationState extends State<MainNavigation> {
               }
 
               if (matchedNote != null) {
-                await FamilyNotesStore.appendToNote(
+                final err = await FamilyNotesStore.appendToNote(
                   familieCode: widget.familieCode,
                   note: matchedNote,
                   addition: inhalt.isNotEmpty ? inhalt : titel,
                   forceList: isList,
                 );
+                if (err != null) noteCloudError = err;
                 final matchedTitle = (matchedNote['titel'] ?? titel).toString();
                 noteTitles.add('${_s.t('Ergänzt', 'Updated')}: $matchedTitle');
               } else {
@@ -2911,17 +3021,19 @@ class _MainNavigationState extends State<MainNavigation> {
                   rawText: inhalt,
                   isList: isList,
                 );
-                await FamilyNotesStore.addNote(
+                final err = await FamilyNotesStore.addNote(
                   familieCode: widget.familieCode,
                   titel: titel.isEmpty ? _s.t('Notiz', 'Note') : titel,
                   inhalt: formattedBody,
                   autor: widget.meinName,
                 );
+                if (err != null) noteCloudError = err;
                 noteTitles.add(titel.isEmpty ? inhalt : titel);
               }
             }
             if (noteTitles.isNotEmpty) {
-              summaryParts.add('${_s.t('Notiz', 'Note')}: ${noteTitles.join(', ')}');
+              final errSuffix = noteCloudError != null ? ' [Cloud-Fehler: $noteCloudError]' : '';
+              summaryParts.add('${_s.t('Notiz', 'Note')}: ${noteTitles.join(', ')}$errSuffix');
             }
 
             setState(() {
@@ -3080,7 +3192,7 @@ class _MainNavigationState extends State<MainNavigation> {
         }
       } else if (intentType == 'notiz') {
         final parsedNote = VoiceCommandParser.parseNotiz(correctedText, isEn: _isEn);
-        await FamilyNotesStore.addNote(
+        final noteErr = await FamilyNotesStore.addNote(
           familieCode: widget.familieCode,
           titel: parsedNote['titel']!,
           inhalt: parsedNote['inhalt']!,
@@ -3093,11 +3205,12 @@ class _MainNavigationState extends State<MainNavigation> {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              backgroundColor: const Color(0xFF1E222B),
-              content: Text(_s.t(
-                'Notiz gespeichert: ${parsedNote['titel']}',
-                'Note saved: ${parsedNote['titel']}',
-              )),
+              backgroundColor: noteErr == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
+              content: Text(
+                noteErr == null
+                    ? _s.t('Notiz gespeichert: ${parsedNote['titel']}', 'Note saved: ${parsedNote['titel']}')
+                    : _s.t('Lokal gespeichert (Cloud-Fehler: $noteErr)', 'Saved locally (Cloud error: $noteErr)'),
+              ),
             ),
           );
         }
@@ -5687,7 +5800,7 @@ class FamilyNotesStore {
     }
   }
 
-  static Future<void> addNote({
+  static Future<String?> addNote({
     required String familieCode,
     required String titel,
     required String inhalt,
@@ -5705,15 +5818,17 @@ class FamilyNotesStore {
 
     try {
       await Supabase.instance.client.from('familien_notizen').insert(newEntry);
-    } catch (_) {
+      return null;
+    } catch (e) {
       final current = await loadNotes(familieCode);
       newEntry['id'] = 'local_${DateTime.now().millisecondsSinceEpoch}';
       current.insert(0, newEntry);
       await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+      return e.toString();
     }
   }
 
-  static Future<void> updateNote({
+  static Future<String?> updateNote({
     required String familieCode,
     required dynamic id,
     required String titel,
@@ -5721,13 +5836,18 @@ class FamilyNotesStore {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final idStr = '$id';
+    String? cloudError;
     if (!idStr.startsWith('local_') && id != null) {
       try {
         await Supabase.instance.client.from('familien_notizen').update({
           'titel': titel,
           'inhalt': inhalt,
         }).eq('id', id);
-      } catch (_) {}
+      } catch (e) {
+        cloudError = e.toString();
+      }
+    } else {
+      cloudError = 'Nur lokal gespeichert (keine Cloud-ID)';
     }
 
     final current = await loadNotes(familieCode);
@@ -5738,16 +5858,17 @@ class FamilyNotesStore {
       }
     }
     await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+    return cloudError;
   }
 
-  static Future<void> appendToNote({
+  static Future<String?> appendToNote({
     required String familieCode,
     required Map<String, dynamic> note,
     required String addition,
     bool forceList = false,
   }) async {
     final cleanAddition = addition.trim();
-    if (cleanAddition.isEmpty) return;
+    if (cleanAddition.isEmpty) return null;
 
     final existingRaw = (note['inhalt'] ?? '').toString();
     final existingTitle = (note['titel'] ?? '').toString();
@@ -5768,7 +5889,7 @@ class FamilyNotesStore {
       updatedInhalt = cleanExisting.isEmpty ? cleanAddition : '$cleanExisting\n$cleanAddition';
     }
 
-    await updateNote(
+    return updateNote(
       familieCode: familieCode,
       id: note['id'],
       titel: existingTitle,
@@ -5776,20 +5897,24 @@ class FamilyNotesStore {
     );
   }
 
-  static Future<void> deleteNote({
+  static Future<String?> deleteNote({
     required String familieCode,
     required dynamic id,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final idStr = '$id';
+    String? cloudError;
     if (!idStr.startsWith('local_') && id != null) {
       try {
         await Supabase.instance.client.from('familien_notizen').delete().eq('id', id);
-      } catch (_) {}
+      } catch (e) {
+        cloudError = e.toString();
+      }
     }
     final current = await loadNotes(familieCode);
     current.removeWhere((n) => '${n['id']}' == idStr);
     await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+    return cloudError;
   }
 }
 
@@ -6076,15 +6201,16 @@ class _NotizenScreenState extends State<NotizenScreen> {
                   isList: isListMode,
                 );
 
+                String? cloudErr;
                 if (isEdit) {
-                  await FamilyNotesStore.updateNote(
+                  cloudErr = await FamilyNotesStore.updateNote(
                     familieCode: widget.familieCode,
                     id: existing['id'],
                     titel: finalTitle,
                     inhalt: encodedBody,
                   );
                 } else {
-                  await FamilyNotesStore.addNote(
+                  cloudErr = await FamilyNotesStore.addNote(
                     familieCode: widget.familieCode,
                     titel: finalTitle,
                     inhalt: encodedBody,
@@ -6092,6 +6218,20 @@ class _NotizenScreenState extends State<NotizenScreen> {
                   );
                 }
                 await _fetchNotes();
+                if (mounted && cloudErr != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      duration: const Duration(seconds: 6),
+                      backgroundColor: const Color(0xFFE56B55),
+                      content: Text(
+                        _s.t(
+                          'Cloud-Speicherfehler (Notiz nur lokal): $cloudErr',
+                          'Cloud save error (note saved locally only): $cloudErr',
+                        ),
+                      ),
+                    ),
+                  );
+                }
               },
               child: Text(
                 _s.t('Speichern', 'Save'),
@@ -6108,10 +6248,24 @@ class _NotizenScreenState extends State<NotizenScreen> {
     setState(() {
       _notes.removeWhere((n) => '${n['id']}' == '${note['id']}');
     });
-    await FamilyNotesStore.deleteNote(
+    final cloudErr = await FamilyNotesStore.deleteNote(
       familieCode: widget.familieCode,
       id: note['id'],
     );
+    if (mounted && cloudErr != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 6),
+          backgroundColor: const Color(0xFFE56B55),
+          content: Text(
+            _s.t(
+              'Cloud-Löschfehler: $cloudErr',
+              'Cloud delete error: $cloudErr',
+            ),
+          ),
+        ),
+      );
+    }
   }
 
   @override
