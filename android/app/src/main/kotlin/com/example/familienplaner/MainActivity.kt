@@ -1,25 +1,37 @@
 package com.example.familienplaner
 
 import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.util.Calendar
 import java.util.TimeZone
 
 class MainActivity : FlutterActivity() {
     private val calendarChannelName = "family_planner/native_calendar"
     private val speechChannelName = "family_planner/native_speech"
+    private val remindersChannelName = "family_planner/native_reminders"
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var speechChannel: MethodChannel? = null
@@ -299,6 +311,130 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // ==================== 3. PUSH-BENACHRICHTIGUNGEN & SYSTEM-WECKER ====================
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, remindersChannelName).setMethodCallHandler { call, result ->
+            val isEn = (call.argument<String>("lang") ?: "de") == "en"
+
+            when (call.method) {
+                "scheduleNotification" -> {
+                    val id = call.argument<Number>("id")?.toInt() ?: 1001
+                    val title = call.argument<String>("title") ?: if (isEn) "Reminder" else "Erinnerung"
+                    val body = call.argument<String>("body") ?: ""
+                    val triggerMillis = call.argument<Number>("triggerMillis")?.toLong() ?: 0L
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            301
+                        )
+                    }
+
+                    try {
+                        val intent = Intent(this, ReminderAlarmReceiver::class.java).apply {
+                            putExtra("id", id)
+                            putExtra("title", title)
+                            putExtra("body", body)
+                        }
+                        val pendingIntent = PendingIntent.getBroadcast(
+                            this,
+                            id,
+                            intent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                            alarmManager.setAndAllowWhileIdle(
+                                AlarmManager.RTC_WAKEUP,
+                                triggerMillis,
+                                pendingIntent
+                            )
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            alarmManager.setExactAndAllowWhileIdle(
+                                AlarmManager.RTC_WAKEUP,
+                                triggerMillis,
+                                pendingIntent
+                            )
+                        } else {
+                            alarmManager.setExact(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+                        }
+                        result.success(mapOf("ok" to true))
+                    } catch (e: Exception) {
+                        result.success(
+                            mapOf(
+                                "error" to (e.message ?: if (isEn) "Notification error" else "Fehler bei Benachrichtigung")
+                            )
+                        )
+                    }
+                }
+
+                "cancelNotification" -> {
+                    val id = call.argument<Number>("id")?.toInt() ?: 1001
+                    try {
+                        val intent = Intent(this, ReminderAlarmReceiver::class.java)
+                        val pendingIntent = PendingIntent.getBroadcast(
+                            this,
+                            id,
+                            intent,
+                            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        if (pendingIntent != null) {
+                            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                            alarmManager.cancel(pendingIntent)
+                            pendingIntent.cancel()
+                        }
+                        NotificationManagerCompat.from(this).cancel(id)
+                        result.success(mapOf("ok" to true))
+                    } catch (e: Exception) {
+                        result.success(mapOf("error" to (e.message ?: "Cancel error")))
+                    }
+                }
+
+                "setSystemAlarm" -> {
+                    val hour = call.argument<Number>("hour")?.toInt() ?: 8
+                    val minute = call.argument<Number>("minute")?.toInt() ?: 0
+                    val message = call.argument<String>("message") ?: if (isEn) "Reminder" else "Erinnerung"
+                    val dartWeekday = call.argument<Number>("weekday")?.toInt() // 1=Mo .. 7=So
+
+                    try {
+                        val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                            putExtra(AlarmClock.EXTRA_HOUR, hour)
+                            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                            putExtra(AlarmClock.EXTRA_MESSAGE, message)
+                            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                            if (dartWeekday != null) {
+                                val calDay = when (dartWeekday) {
+                                    1 -> Calendar.MONDAY
+                                    2 -> Calendar.TUESDAY
+                                    3 -> Calendar.WEDNESDAY
+                                    4 -> Calendar.THURSDAY
+                                    5 -> Calendar.FRIDAY
+                                    6 -> Calendar.SATURDAY
+                                    7 -> Calendar.SUNDAY
+                                    else -> Calendar.MONDAY
+                                }
+                                putExtra(AlarmClock.EXTRA_DAYS, arrayListOf(calDay))
+                            }
+                        }
+                        startActivity(alarmIntent)
+                        result.success(mapOf("ok" to true))
+                    } catch (e: Exception) {
+                        result.success(
+                            mapOf(
+                                "error" to (e.message ?: if (isEn) "Clock app unavailable" else "Uhr-App nicht verfügbar")
+                            )
+                        )
+                    }
+                }
+
+                else -> result.notImplemented()
+            }
+        }
     }
 
     private fun hasCalendarPermissions(): Boolean {
@@ -411,5 +547,52 @@ class MainActivity : FlutterActivity() {
         speechRecognizer?.destroy()
         speechRecognizer = null
         super.onDestroy()
+    }
+}
+
+// ==================== BROADCAST RECEIVER FÜR PUSH-ERINNERUNGEN ====================
+class ReminderAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getIntExtra("id", 1001)
+        val title = intent.getStringExtra("title") ?: "Erinnerung"
+        val body = intent.getStringExtra("body") ?: ""
+        val channelId = "family_planner_reminders"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Familien-Erinnerungen",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Benachrichtigungen für Aufgaben und Erinnerungen"
+                enableVibration(true)
+            }
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(channel)
+        }
+
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            id,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        }
     }
 }
