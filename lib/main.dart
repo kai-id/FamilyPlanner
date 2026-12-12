@@ -3636,6 +3636,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                     children: [
                       Expanded(
                         child: GridView.builder(
+                          padding: EdgeInsets.zero,
                           physics: const NeverScrollableScrollPhysics(),
                           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: 7,
@@ -3770,9 +3771,13 @@ class _KalenderScreenState extends State<KalenderScreen> {
             )
           else ...[
             GridView.builder(
+              padding: EdgeInsets.zero,
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 7, childAspectRatio: 1.2),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 7,
+                childAspectRatio: 1.28,
+              ),
               itemCount: totalCells,
               itemBuilder: (context, index) {
                 if (index < firstWeekdayOffset) return const SizedBox.shrink();
@@ -3825,61 +3830,97 @@ class _KalenderScreenState extends State<KalenderScreen> {
                 );
               },
             ),
-            GestureDetector(
-              onTap: () {
-                HapticFeedback.selectionClick();
-                setState(() => _isMonthExpanded = true);
-              },
-              child: Padding(
-                padding: const EdgeInsets.only(top: 2, bottom: 6),
-                child: Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: Colors.black26,
-                      borderRadius: BorderRadius.circular(4),
+            const SizedBox(height: 6),
+            Expanded(
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFCFBF8),
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.04),
+                      blurRadius: 12,
+                      offset: const Offset(0, -3),
                     ),
-                  ),
+                  ],
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    GestureDetector(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _isMonthExpanded = true);
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 2, bottom: 8),
+                        child: Center(
+                          child: Container(
+                            width: 36,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.black26,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          _s.t(
+                            'EINTRÄGE AM ${_s.formatDayMonthYear(_selectedDate)}',
+                            'ENTRIES ON ${_s.formatDayMonthYear(_selectedDate)}',
+                          ),
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
+                        ),
+                        Flexible(
+                          child: Text(
+                            _debugText,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10, color: Colors.black45),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: _isLoading && tagesTermine.isEmpty
+                          ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                          : tagesTermine.isEmpty
+                              ? Center(
+                                  child: Text(
+                                    _s.t('Keine Termine oder Aufgaben an diesem Tag.', 'No events or tasks on this day.'),
+                                    style: const TextStyle(color: Colors.black45, fontSize: 13),
+                                  ),
+                                )
+                              : ListView.builder(
+                                  padding: const EdgeInsets.only(bottom: 72),
+                                  itemCount: tagesTermine.length,
+                                  itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
+                                ),
+                    ),
+                  ],
                 ),
               ),
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  _s.t(
-                    'EINTRÄGE AM ${_s.formatDayMonthYear(_selectedDate)}',
-                    'ENTRIES ON ${_s.formatDayMonthYear(_selectedDate)}',
-                  ),
-                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.black54),
-                ),
-                Flexible(
-                  child: Text(_debugText, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: Colors.black45)),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: _isLoading && tagesTermine.isEmpty
-                  ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
-                  : tagesTermine.isEmpty
-                      ? Center(
-                          child: Text(
-                            _s.t('Keine Termine oder Aufgaben an diesem Tag.', 'No events or tasks on this day.'),
-                            style: const TextStyle(color: Colors.black45, fontSize: 13),
-                          ),
-                        )
-                      : ListView.builder(
-                          padding: const EdgeInsets.only(bottom: 64),
-                          itemCount: tagesTermine.length,
-                          itemBuilder: (context, idx) => _buildEventCard(tagesTermine[idx]),
-                        ),
             ),
           ],
         ],
       ),
     );
+  }
+
+  int? _parseMinutesFromSortKey(String sortKey) {
+    if (!sortKey.contains(':') || sortKey == '00:00') return null;
+    final parts = sortKey.split(':');
+    final h = int.tryParse(parts[0].trim());
+    final m = int.tryParse(parts[1].trim());
+    if (h == null || m == null) return null;
+    return h * 60 + m;
   }
 
   Widget _buildWocheView() {
@@ -3993,151 +4034,346 @@ class _KalenderScreenState extends State<KalenderScreen> {
           const SizedBox(height: 10),
           if (_isWeekExpanded)
             Expanded(
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: weekDays.map((day) {
-                        final isSelected = _isSameDay(day, _selectedDate);
-                        final isToday = _isSameDay(day, DateTime.now());
-                        final dayEvents = _eventsForDay(day);
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  const double timeAxisWidth = 34.0;
+                  const int startHour = 7;
+                  const int endHour = 22;
+                  const int totalHours = endHour - startHour;
 
-                        return Expanded(
-                          child: GestureDetector(
-                            onTap: () {
-                              setState(() {
-                                _selectedDate = day;
-                                _isWeekExpanded = false;
-                              });
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.fromLTRB(2, 6, 2, 4),
-                              decoration: BoxDecoration(
-                                color: isSelected
-                                    ? const Color(0xFFF3D078).withOpacity(0.28)
-                                    : Colors.white.withOpacity(0.65),
-                                border: Border.all(
-                                  color: isSelected
-                                      ? const Color(0xFFE56B55)
-                                      : Colors.black.withOpacity(0.07),
-                                  width: isSelected ? 1.2 : 0.5,
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Center(
-                                    child: Text(
-                                      _s.wochentageKurz[day.weekday - 1],
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.bold,
-                                        color: isToday ? const Color(0xFFE56B55) : Colors.black45,
-                                      ),
-                                    ),
+                  final allDayByDay = weekDays.map((d) {
+                    return _eventsForDay(d)
+                        .where((ev) => _parseMinutesFromSortKey((ev['sortKey'] ?? '').toString()) == null)
+                        .toList();
+                  }).toList();
+
+                  final timedByDay = weekDays.map((d) {
+                    return _eventsForDay(d)
+                        .where((ev) => _parseMinutesFromSortKey((ev['sortKey'] ?? '').toString()) != null)
+                        .toList();
+                  }).toList();
+
+                  final int maxAllDayCount = allDayByDay.fold<int>(0, (prev, list) => max(prev, list.length));
+                  final double allDayRowHeight = maxAllDayCount > 0 ? min(54.0, maxAllDayCount * 22.0 + 6.0) : 0.0;
+
+                  return Column(
+                    children: [
+                      Row(
+                        children: [
+                          const SizedBox(width: timeAxisWidth),
+                          ...weekDays.map((day) {
+                            final isSelected = _isSameDay(day, _selectedDate);
+                            final isToday = _isSameDay(day, DateTime.now());
+                            return Expanded(
+                              child: GestureDetector(
+                                onTap: () {
+                                  setState(() {
+                                    _selectedDate = day;
+                                    _isWeekExpanded = false;
+                                  });
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: isSelected
+                                        ? const Color(0xFFE56B55).withOpacity(0.10)
+                                        : Colors.transparent,
+                                    borderRadius: const BorderRadius.vertical(top: Radius.circular(10)),
                                   ),
-                                  const SizedBox(height: 3),
-                                  Center(
-                                    child: Container(
-                                      width: 22,
-                                      height: 22,
-                                      alignment: Alignment.center,
-                                      decoration: BoxDecoration(
-                                        color: isToday ? const Color(0xFFE56B55) : Colors.transparent,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Text(
-                                        '${day.day}',
+                                  child: Column(
+                                    children: [
+                                      Text(
+                                        _s.wochentageKurz[day.weekday - 1],
                                         style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: (isToday || isSelected) ? FontWeight.w800 : FontWeight.w600,
-                                          color: isToday ? Colors.white : Colors.black87,
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: (isSelected || isToday) ? const Color(0xFFE56B55) : Colors.black45,
                                         ),
                                       ),
-                                    ),
+                                      const SizedBox(height: 3),
+                                      Container(
+                                        width: 24,
+                                        height: 24,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: isSelected
+                                              ? const Color(0xFFE56B55)
+                                              : (isToday ? const Color(0xFFF3D078) : Colors.transparent),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Text(
+                                          '${day.day}',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: isSelected ? Colors.white : Colors.black87,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  const SizedBox(height: 6),
-                                  Expanded(
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+
+                      if (allDayRowHeight > 0)
+                        Container(
+                          height: allDayRowHeight,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withOpacity(0.55),
+                            border: Border(
+                              top: BorderSide(color: Colors.black.withOpacity(0.06)),
+                              bottom: BorderSide(color: Colors.black.withOpacity(0.08)),
+                            ),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              SizedBox(
+                                width: timeAxisWidth,
+                                child: Center(
+                                  child: Text(
+                                    _s.t('Tag', 'All'),
+                                    style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: Colors.black38),
+                                  ),
+                                ),
+                              ),
+                              ...List.generate(7, (i) {
+                                final isSelected = _isSameDay(weekDays[i], _selectedDate);
+                                final items = allDayByDay[i];
+                                return Expanded(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: isSelected ? const Color(0xFFE56B55).withOpacity(0.08) : null,
+                                      border: Border(
+                                        left: BorderSide(color: Colors.black.withOpacity(0.05), width: 0.5),
+                                      ),
+                                    ),
                                     child: SingleChildScrollView(
                                       physics: const NeverScrollableScrollPhysics(),
                                       child: Column(
                                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                                        children: dayEvents.map((ev) {
+                                        children: items.map((ev) {
                                           final Color dotColor = ev['punkt'] as Color;
-                                          final String rawTitle = (ev['titel'] ?? '').toString();
-                                          final String sortKey = (ev['sortKey'] ?? '').toString();
-                                          final bool showTime = sortKey.contains(':') && sortKey != '00:00';
                                           return Container(
-                                            margin: const EdgeInsets.only(bottom: 4),
-                                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 3),
+                                            margin: const EdgeInsets.only(bottom: 2),
+                                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1.5),
                                             decoration: BoxDecoration(
                                               color: dotColor.withOpacity(0.22),
-                                              borderRadius: BorderRadius.circular(5),
-                                              border: Border(
-                                                left: BorderSide(color: dotColor, width: 2.5),
-                                              ),
+                                              borderRadius: BorderRadius.circular(4),
                                             ),
-                                            child: Column(
-                                              crossAxisAlignment: CrossAxisAlignment.start,
-                                              children: [
-                                                if (showTime)
-                                                  Text(
-                                                    sortKey,
-                                                    style: TextStyle(
-                                                      fontSize: 8.5,
-                                                      fontWeight: FontWeight.w800,
-                                                      color: dotColor,
-                                                    ),
-                                                  ),
-                                                Text(
-                                                  rawTitle,
-                                                  maxLines: 3,
-                                                  overflow: TextOverflow.ellipsis,
-                                                  style: const TextStyle(
-                                                    fontSize: 9.5,
-                                                    height: 1.15,
-                                                    fontWeight: FontWeight.w700,
-                                                    color: Color(0xFF1E222B),
-                                                  ),
-                                                ),
-                                              ],
+                                            child: Text(
+                                              (ev['titel'] ?? '').toString(),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 9,
+                                                fontWeight: FontWeight.w700,
+                                                color: Color(0xFF1E222B),
+                                              ),
                                             ),
                                           );
                                         }).toList(),
                                       ),
                                     ),
                                   ),
-                                ],
+                                );
+                              }),
+                            ],
+                          ),
+                        ),
+
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, gridConstraints) {
+                            final double gridHeight = gridConstraints.maxHeight;
+                            final double hourHeight = gridHeight / totalHours;
+
+                            return Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                SizedBox(
+                                  width: timeAxisWidth,
+                                  child: Stack(
+                                    children: [8, 12, 16, 20].map((h) {
+                                      final topY = (h - startHour) * hourHeight - 6;
+                                      return Positioned(
+                                        top: topY.clamp(0.0, gridHeight - 14),
+                                        left: 0,
+                                        right: 4,
+                                        child: Text(
+                                          '${h.toString().padLeft(2, '0')}:00',
+                                          textAlign: TextAlign.right,
+                                          style: const TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.w600,
+                                            color: Colors.black45,
+                                          ),
+                                        ),
+                                      );
+                                    }).toList(),
+                                  ),
+                                ),
+
+                                Expanded(
+                                  child: Stack(
+                                    children: [
+                                      ...List.generate(totalHours, (idx) {
+                                        final hour = startHour + idx;
+                                        final isMajor = hour % 4 == 0;
+                                        return Positioned(
+                                          top: idx * hourHeight,
+                                          left: 0,
+                                          right: 0,
+                                          child: Container(
+                                            height: 0.7,
+                                            color: Colors.black.withOpacity(isMajor ? 0.09 : 0.04),
+                                          ),
+                                        );
+                                      }),
+
+                                      Row(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: List.generate(7, (dayIdx) {
+                                          final day = weekDays[dayIdx];
+                                          final isSelected = _isSameDay(day, _selectedDate);
+                                          final events = timedByDay[dayIdx];
+
+                                          double lastBottom = -10.0;
+                                          const double cardHeight = 46.0;
+
+                                          return Expanded(
+                                            child: GestureDetector(
+                                              behavior: HitTestBehavior.opaque,
+                                              onTap: () {
+                                                setState(() {
+                                                  _selectedDate = day;
+                                                  _isWeekExpanded = false;
+                                                });
+                                              },
+                                              child: Container(
+                                                decoration: BoxDecoration(
+                                                  color: isSelected
+                                                      ? const Color(0xFFE56B55).withOpacity(0.08)
+                                                      : Colors.white.withOpacity(0.45),
+                                                  border: Border(
+                                                    left: BorderSide(
+                                                      color: Colors.black.withOpacity(0.05),
+                                                      width: 0.5,
+                                                    ),
+                                                  ),
+                                                ),
+                                                child: Stack(
+                                                  clipBehavior: Clip.none,
+                                                  children: events.map((ev) {
+                                                    final Color dotColor = ev['punkt'] as Color;
+                                                    final String sortKey = (ev['sortKey'] ?? '').toString();
+                                                    final String rawTitle = (ev['titel'] ?? '').toString();
+                                                    final int mins = _parseMinutesFromSortKey(sortKey) ?? (startHour * 60);
+                                                    final double clampedHours =
+                                                        ((mins / 60.0) - startHour).clamp(0.0, totalHours - 1.2);
+
+                                                    double topPos = clampedHours * hourHeight;
+                                                    if (topPos < lastBottom + 2) {
+                                                      topPos = lastBottom + 2;
+                                                    }
+                                                    topPos = topPos.clamp(0.0, max(0.0, gridHeight - cardHeight));
+                                                    lastBottom = topPos + cardHeight;
+
+                                                    return Positioned(
+                                                      top: topPos,
+                                                      left: 2,
+                                                      right: 2,
+                                                      height: cardHeight,
+                                                      child: Container(
+                                                        padding: const EdgeInsets.all(3),
+                                                        decoration: BoxDecoration(
+                                                          color: dotColor.withOpacity(0.20),
+                                                          borderRadius: BorderRadius.circular(7),
+                                                          border: Border.all(
+                                                            color: dotColor.withOpacity(0.35),
+                                                            width: 0.6,
+                                                          ),
+                                                        ),
+                                                        child: Column(
+                                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                                          children: [
+                                                            Container(
+                                                              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                                                              decoration: BoxDecoration(
+                                                                color: dotColor,
+                                                                borderRadius: BorderRadius.circular(4),
+                                                              ),
+                                                              child: Text(
+                                                                sortKey,
+                                                                style: const TextStyle(
+                                                                  fontSize: 8,
+                                                                  fontWeight: FontWeight.w800,
+                                                                  color: Colors.white,
+                                                                  height: 1.0,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                            Text(
+                                                              rawTitle,
+                                                              maxLines: 2,
+                                                              overflow: TextOverflow.ellipsis,
+                                                              style: const TextStyle(
+                                                                fontSize: 9,
+                                                                height: 1.08,
+                                                                fontWeight: FontWeight.w700,
+                                                                color: Color(0xFF1E222B),
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }).toList(),
+                                                ),
+                                              ),
+                                            ),
+                                          );
+                                        }),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.black26,
+                                borderRadius: BorderRadius.circular(4),
                               ),
                             ),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Container(
-                          width: 32,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: Colors.black26,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _s.t('Woche im Detail • Tag tippen für Liste', 'Week in detail • Tap day for list'),
+                              style: const TextStyle(fontSize: 10.5, color: Colors.black45, fontWeight: FontWeight.w600),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          _s.t('Nach oben wischen oder Tag tippen für Liste', 'Swipe up or tap a day for list view'),
-                          style: const TextStyle(fontSize: 10.5, color: Colors.black45, fontWeight: FontWeight.w600),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
+                      ),
+                    ],
+                  );
+                },
               ),
             )
           else ...[
