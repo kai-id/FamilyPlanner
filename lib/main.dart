@@ -439,6 +439,47 @@ class FamilyTasksStore {
     }
   }
 
+  static Future<void> updateTask({
+    required String familieCode,
+    required dynamic id,
+    required String titel,
+    required String datumIso,
+    required String uhrzeit,
+    required String person,
+  }) async {
+    final idStr = '$id';
+    final prefs = await SharedPreferences.getInstance();
+
+    if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
+      try {
+        await Supabase.instance.client.from('familien_aufgaben').update({
+          'titel': titel,
+          'datum': datumIso,
+          'uhrzeit': uhrzeit,
+          'person': person,
+        }).eq('id', id);
+      } catch (_) {}
+    }
+
+    final raw = prefs.getString(_cacheKey(familieCode));
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final list = (jsonDecode(raw) as List<dynamic>)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        for (final item in list) {
+          if (buildFallbackKey(item) == idStr || '${item['id']}' == idStr) {
+            item['titel'] = titel;
+            item['datum'] = datumIso;
+            item['uhrzeit'] = uhrzeit;
+            item['person'] = person;
+          }
+        }
+        await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
+      } catch (_) {}
+    }
+  }
+
   static Future<void> deleteTask({
     required String familieCode,
     required dynamic id,
@@ -1189,15 +1230,46 @@ class _SetupScreenState extends State<SetupScreen> {
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
                   suffixIcon: _isCreateNewMode
                       ? IconButton(
-                          tooltip: s.t('Neuen Code würfeln', 'Generate new code'),
-                          icon: const Icon(Icons.casino_outlined),
+                          tooltip: s.t('Code kopieren', 'Copy code'),
+                          icon: const Icon(Icons.copy_rounded, size: 20),
                           onPressed: () {
-                            setState(() => _codeController.text = FamilySettingsStore.generateSecureFamilyCode());
+                            Clipboard.setData(ClipboardData(text: _codeController.text.trim()));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                backgroundColor: const Color(0xFF1E222B),
+                                content: Text(s.t('Familien-Code kopiert!', 'Family code copied!')),
+                              ),
+                            );
                           },
                         )
                       : null,
                 ),
               ),
+              if (_isCreateNewMode) ...[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      backgroundColor: const Color(0xFFEBE8DF),
+                      foregroundColor: const Color(0xFF1E222B),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    icon: const Icon(Icons.casino_outlined, size: 18, color: Color(0xFFE56B55)),
+                    label: Text(
+                      s.t('Neuen Code generieren', 'Generate new code'),
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _codeController.text = FamilySettingsStore.generateSecureFamilyCode();
+                      });
+                    },
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
               TextField(
                 controller: _pinController,
@@ -2353,6 +2425,73 @@ class _MainNavigationState extends State<MainNavigation> {
                         ),
                       ),
                     ),
+                    if (tempAiEnabled) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF3D078).withOpacity(0.28),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFF3D078)),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFF1E222B)),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    ds.t(
+                                      'Einen kostenlosen API-Key kannst du dir im Google AI Studio erstellen:',
+                                      'You can generate a free API key in Google AI Studio:',
+                                    ),
+                                    style: const TextStyle(fontSize: 11.5, color: Color(0xFF1E222B), height: 1.3),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  GestureDetector(
+                                    onTap: () {
+                                      Clipboard.setData(
+                                        const ClipboardData(text: 'https://aistudio.google.com/apikey'),
+                                      );
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                          backgroundColor: const Color(0xFF1E222B),
+                                          content: Text(
+                                            ds.t(
+                                              'Link kopiert: aistudio.google.com/apikey',
+                                              'Link copied: aistudio.google.com/apikey',
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                    child: Row(
+                                      children: [
+                                        const Expanded(
+                                          child: Text(
+                                            'aistudio.google.com/apikey',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w800,
+                                              color: Color(0xFFE56B55),
+                                              decoration: TextDecoration.underline,
+                                            ),
+                                          ),
+                                        ),
+                                        const Icon(Icons.copy_rounded, size: 14, color: Color(0xFFE56B55)),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                     const Divider(height: 24),
                     SizedBox(
                       width: double.infinity,
@@ -3391,6 +3530,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
         result.add({
           'id': row['id'],
           'titel': row['titel'] ?? '',
+          'datum': targetIso,
+          'rawTime': rawTime,
           'person': person,
           'zeit': '$displayTime • $person (${_s.t('Geteilt', 'Shared')})',
           'sortKey': rawTime,
@@ -3415,6 +3556,8 @@ class _KalenderScreenState extends State<KalenderScreen> {
         result.add({
           'id': row['id'],
           'titel': row['titel'] ?? '',
+          'datum': targetIso,
+          'rawTime': rawTime,
           'person': person,
           'zeit': '$displayTime • $person • ${_s.t('Erinnerung', 'Reminder')}',
           'sortKey': rawTime,
@@ -3484,13 +3627,25 @@ class _KalenderScreenState extends State<KalenderScreen> {
     return result;
   }
 
-  void _addTerminDialog() {
-    final titelController = TextEditingController();
-    final zeitController = TextEditingController(text: '17:00');
-    bool isTaskMode = false;
+  void _openTerminDialog({Map<String, dynamic>? existing}) {
+    final bool isEdit = existing != null;
+    final titelController = TextEditingController(text: isEdit ? (existing['titel'] ?? '').toString() : '');
+    final zeitController = TextEditingController(
+      text: isEdit ? (existing['rawTime'] ?? '17:00').toString() : '17:00',
+    );
+
+    DateTime dialogDate = _selectedDate;
+    if (isEdit && existing['datum'] != null) {
+      final parsed = DateTime.tryParse(existing['datum'].toString());
+      if (parsed != null) dialogDate = parsed;
+    }
+
+    bool isTaskMode = isEdit ? (existing['isTask'] == true) : false;
     bool enablePushNotification = true;
     bool enableSystemAlarm = false;
-    String selectedPerson = widget.meinName;
+    String selectedPerson = isEdit
+        ? (existing['person'] ?? widget.meinName).toString()
+        : widget.meinName;
     if (!_members.any((m) => m.name == selectedPerson) && _members.isNotEmpty) {
       selectedPerson = _members.first.name;
     }
@@ -3502,9 +3657,13 @@ class _KalenderScreenState extends State<KalenderScreen> {
           backgroundColor: const Color(0xFFF6F4EE),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
           title: Text(
-            isTaskMode
-                ? _s.t('Aufgabe am ${_s.formatDayMonth(_selectedDate)}', 'Task on ${_s.formatDayMonth(_selectedDate)}')
-                : _s.t('Termin am ${_s.formatDayMonth(_selectedDate)}', 'Event on ${_s.formatDayMonth(_selectedDate)}'),
+            isEdit
+                ? (isTaskMode
+                    ? _s.t('Aufgabe bearbeiten', 'Edit Task')
+                    : _s.t('Termin bearbeiten', 'Edit Event'))
+                : (isTaskMode
+                    ? _s.t('Aufgabe am ${_s.formatDayMonth(dialogDate)}', 'Task on ${_s.formatDayMonth(dialogDate)}')
+                    : _s.t('Termin am ${_s.formatDayMonth(dialogDate)}', 'Event on ${_s.formatDayMonth(dialogDate)}')),
             style: const TextStyle(fontWeight: FontWeight.w800),
           ),
           content: SingleChildScrollView(
@@ -3512,59 +3671,61 @@ class _KalenderScreenState extends State<KalenderScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  padding: const EdgeInsets.all(4),
-                  decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(14)),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () {
-                            setDialogState(() {
-                              isTaskMode = false;
-                              if (zeitController.text == '08:00') zeitController.text = '17:00';
-                            });
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            decoration: BoxDecoration(
-                              color: !isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              _s.t('Termin', 'Event'),
-                              style: TextStyle(fontWeight: !isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
-                            ),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: GestureDetector(
-                          onTap: () {
-                            setDialogState(() {
-                              isTaskMode = true;
-                              if (zeitController.text == '17:00') zeitController.text = '08:00';
-                            });
-                          },
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            decoration: BoxDecoration(
-                              color: isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            alignment: Alignment.center,
-                            child: Text(
-                              _s.t('Aufgabe / Erinnerung', 'Task / Reminder'),
-                              style: TextStyle(fontWeight: isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                if (!isEdit) ...[
+                  Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(color: const Color(0xFFEBE8DF), borderRadius: BorderRadius.circular(14)),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () {
+                              setDialogState(() {
+                                isTaskMode = false;
+                                if (zeitController.text == '08:00') zeitController.text = '17:00';
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              decoration: BoxDecoration(
+                                color: !isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                _s.t('Termin', 'Event'),
+                                style: TextStyle(fontWeight: !isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: () {
+                              setDialogState(() {
+                                isTaskMode = true;
+                                if (zeitController.text == '17:00') zeitController.text = '08:00';
+                              });
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              decoration: BoxDecoration(
+                                color: isTaskMode ? const Color(0xFFF3D078) : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                _s.t('Aufgabe / Erinnerung', 'Task / Reminder'),
+                                style: TextStyle(fontWeight: isTaskMode ? FontWeight.bold : FontWeight.w500, fontSize: 13),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
+                  const SizedBox(height: 12),
+                ],
                 TextField(
                   controller: titelController,
                   textCapitalization: TextCapitalization.sentences,
@@ -3575,6 +3736,37 @@ class _KalenderScreenState extends State<KalenderScreen> {
                     filled: true,
                     fillColor: Colors.white,
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                GestureDetector(
+                  onTap: () async {
+                    final picked = await showDatePicker(
+                      context: ctx,
+                      initialDate: dialogDate,
+                      firstDate: DateTime(2020),
+                      lastDate: DateTime(2035),
+                    );
+                    if (picked != null) {
+                      setDialogState(() => dialogDate = picked);
+                    }
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          _s.formatDayMonthYear(dialogDate),
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                        ),
+                        const Icon(Icons.calendar_today_rounded, size: 18, color: Colors.black54),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -3664,30 +3856,33 @@ class _KalenderScreenState extends State<KalenderScreen> {
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
               onPressed: () async {
-                if (titelController.text.trim().isNotEmpty) {
-                  Navigator.pop(ctx);
-                  final titel = titelController.text.trim();
-                  final datumIso = _formatDateIso(_selectedDate);
-                  final uhrzeit = zeitController.text.trim().isEmpty
-                      ? _s.t('Ganztägig', 'All day')
-                      : zeitController.text.trim();
+                if (titelController.text.trim().isEmpty) return;
+                Navigator.pop(ctx);
 
-                  dynamic createdId;
-                  String? notifErr;
-                  String? alarmErr;
+                final titel = titelController.text.trim();
+                final datumIso = _formatDateIso(dialogDate);
+                final uhrzeit = zeitController.text.trim().isEmpty
+                    ? _s.t('Ganztägig', 'All day')
+                    : zeitController.text.trim();
 
+                dynamic itemId = isEdit ? existing['id'] : null;
+                String? notifErr;
+                String? alarmErr;
+
+                if (isEdit) {
                   if (isTaskMode) {
-                    createdId = await FamilyTasksStore.addTask(
+                    await FamilyTasksStore.updateTask(
                       familieCode: widget.familieCode,
+                      id: itemId,
                       titel: titel,
                       datumIso: datumIso,
                       uhrzeit: uhrzeit,
                       person: selectedPerson,
                     );
-
-                    if (enablePushNotification) {
+                    await ReminderNotificationHelper.cancelReminderNotification(itemId);
+                    if (enablePushNotification && existing['erledigt'] != true) {
                       notifErr = await ReminderNotificationHelper.scheduleReminderNotification(
-                        taskId: createdId,
+                        taskId: itemId,
                         titel: titel,
                         datumIso: datumIso,
                         uhrzeit: uhrzeit,
@@ -3695,8 +3890,26 @@ class _KalenderScreenState extends State<KalenderScreen> {
                         isEn: _isEn,
                       );
                     }
-                    if (enableSystemAlarm) {
-                      alarmErr = await ReminderNotificationHelper.setSystemAlarm(
+                  } else {
+                    await _supabase.from('familien_termine').update({
+                      'titel': titel,
+                      'datum': datumIso,
+                      'uhrzeit': uhrzeit,
+                      'person': selectedPerson,
+                    }).eq('id', itemId);
+                  }
+                } else {
+                  if (isTaskMode) {
+                    itemId = await FamilyTasksStore.addTask(
+                      familieCode: widget.familieCode,
+                      titel: titel,
+                      datumIso: datumIso,
+                      uhrzeit: uhrzeit,
+                      person: selectedPerson,
+                    );
+                    if (enablePushNotification) {
+                      notifErr = await ReminderNotificationHelper.scheduleReminderNotification(
+                        taskId: itemId,
                         titel: titel,
                         datumIso: datumIso,
                         uhrzeit: uhrzeit,
@@ -3716,50 +3929,58 @@ class _KalenderScreenState extends State<KalenderScreen> {
                         })
                         .select()
                         .maybeSingle();
-                    createdId = inserted?['id'];
+                    itemId = inserted?['id'];
                   }
+                }
 
-                  String? gcalErr;
-                  if (widget.syncGoogleCalendar) {
-                    gcalErr = await SystemCalendarHelper.exportTerminToGoogleCalendar(
-                      cloudId: createdId,
-                      titel: titel,
-                      datumIso: datumIso,
-                      uhrzeit: uhrzeit,
-                      person: selectedPerson,
-                      targetCalendarId: widget.targetCalendarId,
-                      isEn: _isEn,
-                      isTask: isTaskMode,
-                    );
+                if (isTaskMode && enableSystemAlarm) {
+                  alarmErr = await ReminderNotificationHelper.setSystemAlarm(
+                    titel: titel,
+                    datumIso: datumIso,
+                    uhrzeit: uhrzeit,
+                    person: selectedPerson,
+                    isEn: _isEn,
+                  );
+                }
+
+                String? gcalErr;
+                if (widget.syncGoogleCalendar && itemId != null) {
+                  if (isEdit) {
+                    await SystemCalendarHelper.deleteExportedTermin(itemId);
                   }
-                  await _refreshAll();
-                  if (mounted) {
-                    final List<String> notes = [];
-                    if (isTaskMode && enablePushNotification && notifErr == null) {
-                      notes.add(_s.t('Push aktiv', 'Push active'));
-                    }
-                    if (isTaskMode && enableSystemAlarm && alarmErr == null) {
-                      notes.add(_s.t('Wecker gestellt', 'Alarm set'));
-                    }
-                    if (widget.syncGoogleCalendar && gcalErr == null) {
-                      notes.add(widget.targetCalendarName ?? 'Google Calendar');
-                    }
-                    final firstErr = notifErr ?? alarmErr ?? gcalErr;
-                    if (firstErr != null) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          backgroundColor: const Color(0xFFE56B55),
-                          content: Text('${_s.t('Hinweis', 'Note')}: $firstErr'),
+                  gcalErr = await SystemCalendarHelper.exportTerminToGoogleCalendar(
+                    cloudId: itemId,
+                    titel: titel,
+                    datumIso: datumIso,
+                    uhrzeit: uhrzeit,
+                    person: selectedPerson,
+                    targetCalendarId: widget.targetCalendarId,
+                    isEn: _isEn,
+                    isTask: isTaskMode,
+                  );
+                }
+
+                await _refreshAll();
+                if (mounted) {
+                  final firstErr = notifErr ?? alarmErr ?? gcalErr;
+                  if (firstErr != null) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: const Color(0xFFE56B55),
+                        content: Text('${_s.t('Hinweis', 'Note')}: $firstErr'),
+                      ),
+                    );
+                  } else {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: const Color(0xFF1E222B),
+                        content: Text(
+                          isEdit
+                              ? _s.t('Änderungen gespeichert', 'Changes saved')
+                              : _s.t('Gespeichert', 'Saved'),
                         ),
-                      );
-                    } else if (notes.isNotEmpty) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          backgroundColor: const Color(0xFF1E222B),
-                          content: Text('${_s.t('Gespeichert', 'Saved')} (${notes.join(' • ')})'),
-                        ),
-                      );
-                    }
+                      ),
+                    );
                   }
                 }
               },
@@ -3831,7 +4052,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
           Expanded(
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: isTask ? () => _toggleTaskItem(item) : null,
+              onTap: item['isCloud'] == true ? () => _openTerminDialog(existing: item) : null,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -3849,7 +4070,11 @@ class _KalenderScreenState extends State<KalenderScreen> {
               ),
             ),
           ),
-          if (item['isCloud'] == true)
+          if (item['isCloud'] == true) ...[
+            IconButton(
+              icon: const Icon(Icons.edit_outlined, size: 18, color: Colors.black45),
+              onPressed: () => _openTerminDialog(existing: item),
+            ),
             IconButton(
               icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black45),
               onPressed: () async {
@@ -3864,6 +4089,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
                 await _refreshAll();
               },
             ),
+          ],
         ],
       ),
     );
@@ -5043,7 +5269,7 @@ class _KalenderScreenState extends State<KalenderScreen> {
           right: 20,
           bottom: 20,
           child: GestureDetector(
-            onTap: _addTerminDialog,
+            onTap: () => _openTerminDialog(),
             child: Container(
               width: 42,
               height: 42,
