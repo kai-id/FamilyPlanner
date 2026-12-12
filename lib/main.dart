@@ -1967,6 +1967,9 @@ class MainNavigation extends StatefulWidget {
 class _MainNavigationState extends State<MainNavigation> {
   static const _speechChannel = MethodChannel('family_planner/native_speech');
   final _supabase = Supabase.instance.client;
+  final GlobalKey<KalenderScreenState> _kalenderKey = GlobalKey<KalenderScreenState>();
+  final GlobalKey<EinkaufScreenState> _einkaufKey = GlobalKey<EinkaufScreenState>();
+  final GlobalKey<NotizenScreenState> _notizenKey = GlobalKey<NotizenScreenState>();
 
   int _selectedIndex = 0;
   int _refreshTick = 0;
@@ -1990,6 +1993,18 @@ class _MainNavigationState extends State<MainNavigation> {
 
   bool get _isEn => widget.lang == 'en';
   AppStrings get _s => AppStrings(_isEn);
+  bool get _isAiModeActive => _aiEnabled && _geminiApiKey.trim().isNotEmpty;
+
+  void _onLeftPlusTap() {
+    HapticFeedback.selectionClick();
+    if (_selectedIndex == 0) {
+      _kalenderKey.currentState?.openNewTerminDialog();
+    } else if (_selectedIndex == 1) {
+      _einkaufKey.currentState?.triggerQuickAdd();
+    } else if (_selectedIndex == 2) {
+      _notizenKey.currentState?.openNewNoteEditor();
+    }
+  }
 
   String get _combinedTranscript {
     final parts = [..._accumulatedSegments];
@@ -2635,6 +2650,7 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _onMicHoldStart() async {
+    if (!_isAiModeActive) return;
     HapticFeedback.mediumImpact();
     _accumulatedSegments.clear();
     _currentPartial = '';
@@ -2698,6 +2714,7 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _toggleMicrophoneTap() async {
+    if (!_isAiModeActive) return;
     if (_isListening) {
       _isHoldingMic = false;
       await _speechChannel.invokeMethod('stopListening');
@@ -3252,37 +3269,47 @@ class _MainNavigationState extends State<MainNavigation> {
 
   @override
   Widget build(BuildContext context) {
+    final bool aiActive = _isAiModeActive;
     final List<Widget> screens = [
-      KalenderScreen(
-        key: ValueKey('kal_${_refreshTick}_${widget.lang}'),
-        familieCode: widget.familieCode,
-        meinName: widget.meinName,
-        lang: widget.lang,
-        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
-        syncGoogleCalendar: _syncGoogleCalendar,
-        targetCalendarId: _targetCalendarId,
-        targetCalendarName: _targetCalendarName,
-        familyMembers: _familyMembers,
-        onMembersSynced: (updated) {
-          if (mounted) setState(() => _familyMembers = updated);
-        },
-        onOpenSettings: _openSettingsDialog,
+      KeyedSubtree(
+        key: ValueKey('kal_${_refreshTick}_${widget.lang}_$aiActive'),
+        child: KalenderScreen(
+          key: _kalenderKey,
+          familieCode: widget.familieCode,
+          meinName: widget.meinName,
+          lang: widget.lang,
+          aiActive: aiActive,
+          syncGoogleCalendar: _syncGoogleCalendar,
+          targetCalendarId: _targetCalendarId,
+          targetCalendarName: _targetCalendarName,
+          familyMembers: _familyMembers,
+          onMembersSynced: (updated) {
+            if (mounted) setState(() => _familyMembers = updated);
+          },
+          onOpenSettings: _openSettingsDialog,
+        ),
       ),
-      EinkaufScreen(
-        key: ValueKey('ein_${_refreshTick}_${widget.lang}'),
-        familieCode: widget.familieCode,
-        meinName: widget.meinName,
-        lang: widget.lang,
-        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
-        onOpenSettings: _openSettingsDialog,
+      KeyedSubtree(
+        key: ValueKey('ein_${_refreshTick}_${widget.lang}_$aiActive'),
+        child: EinkaufScreen(
+          key: _einkaufKey,
+          familieCode: widget.familieCode,
+          meinName: widget.meinName,
+          lang: widget.lang,
+          aiActive: aiActive,
+          onOpenSettings: _openSettingsDialog,
+        ),
       ),
-      NotizenScreen(
-        key: ValueKey('not_${_refreshTick}_${widget.lang}'),
-        familieCode: widget.familieCode,
-        meinName: widget.meinName,
-        lang: widget.lang,
-        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
-        onOpenSettings: _openSettingsDialog,
+      KeyedSubtree(
+        key: ValueKey('not_${_refreshTick}_${widget.lang}_$aiActive'),
+        child: NotizenScreen(
+          key: _notizenKey,
+          familieCode: widget.familieCode,
+          meinName: widget.meinName,
+          lang: widget.lang,
+          aiActive: aiActive,
+          onOpenSettings: _openSettingsDialog,
+        ),
       ),
     ];
 
@@ -3360,35 +3387,60 @@ class _MainNavigationState extends State<MainNavigation> {
           padding: const EdgeInsets.fromLTRB(18, 6, 18, 18),
           child: Row(
             children: [
-              GestureDetector(
-                onTap: _toggleMicrophoneTap,
-                onLongPressStart: (_) => _onMicHoldStart(),
-                onLongPressEnd: (_) => _onMicHoldEnd(),
-                onLongPressCancel: () => _onMicHoldEnd(),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  width: 58,
-                  height: 58,
-                  decoration: BoxDecoration(
-                    color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
-                    shape: BoxShape.circle,
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x261E222B),
-                        blurRadius: 12,
-                        offset: Offset(0, 4),
-                      ),
-                    ],
+              if (aiActive)
+                GestureDetector(
+                  onTap: _toggleMicrophoneTap,
+                  onLongPressStart: (_) => _onMicHoldStart(),
+                  onLongPressEnd: (_) => _onMicHoldEnd(),
+                  onLongPressCancel: () => _onMicHoldEnd(),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: 58,
+                    height: 58,
+                    decoration: BoxDecoration(
+                      color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
+                      shape: BoxShape.circle,
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Color(0x261E222B),
+                          blurRadius: 12,
+                          offset: Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: Icon(
+                      _isHoldingMic
+                          ? Icons.mic_rounded
+                          : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
+                      color: _isListening ? Colors.black87 : Colors.white,
+                      size: _isHoldingMic ? 28 : 25,
+                    ),
                   ),
-                  child: Icon(
-                    _isHoldingMic
-                        ? Icons.mic_rounded
-                        : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
-                    color: _isListening ? Colors.black87 : Colors.white,
-                    size: _isHoldingMic ? 28 : 25,
+                )
+              else
+                GestureDetector(
+                  onTap: _onLeftPlusTap,
+                  child: Container(
+                    width: 58,
+                    height: 58,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFF3D078),
+                      shape: BoxShape.circle,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Color(0x261E222B),
+                          blurRadius: 12,
+                          offset: Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: const Icon(
+                      Icons.add_rounded,
+                      color: Colors.black87,
+                      size: 28,
+                    ),
                   ),
                 ),
-              ),
               const SizedBox(width: 14),
               Expanded(
                 child: Container(
@@ -3491,10 +3543,11 @@ class KalenderScreen extends StatefulWidget {
   });
 
   @override
-  State<KalenderScreen> createState() => _KalenderScreenState();
+  State<KalenderScreen> createState() => KalenderScreenState();
 }
 
-class _KalenderScreenState extends State<KalenderScreen> {
+class KalenderScreenState extends State<KalenderScreen> {
+  void openNewTerminDialog() => _openTerminDialog();
   static const _nativeChannel = MethodChannel('family_planner/native_calendar');
   final _supabase = Supabase.instance.client;
   DateTime _selectedDate = DateTime.now();
@@ -5401,29 +5454,30 @@ class _KalenderScreenState extends State<KalenderScreen> {
             ],
           ),
         ),
-        Positioned(
-          right: 20,
-          bottom: 20,
-          child: GestureDetector(
-            onTap: () => _openTerminDialog(),
-            child: Container(
-              width: 42,
-              height: 42,
-              decoration: const BoxDecoration(
-                color: Color(0xFFF3D078),
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x221E222B),
-                    blurRadius: 8,
-                    offset: Offset(0, 3),
-                  ),
-                ],
+        if (widget.aiActive)
+          Positioned(
+            right: 20,
+            bottom: 20,
+            child: GestureDetector(
+              onTap: () => _openTerminDialog(),
+              child: Container(
+                width: 42,
+                height: 42,
+                decoration: const BoxDecoration(
+                  color: Color(0xFFF3D078),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Color(0x221E222B),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: const Icon(Icons.add, size: 22, color: Colors.black87),
               ),
-              child: const Icon(Icons.add, size: 22, color: Colors.black87),
             ),
           ),
-        ),
       ],
     );
   }
@@ -5447,11 +5501,20 @@ class EinkaufScreen extends StatefulWidget {
   });
 
   @override
-  State<EinkaufScreen> createState() => _EinkaufScreenState();
+  State<EinkaufScreen> createState() => EinkaufScreenState();
 }
 
-class _EinkaufScreenState extends State<EinkaufScreen> {
+class EinkaufScreenState extends State<EinkaufScreen> {
   final TextEditingController _itemController = TextEditingController();
+  final FocusNode _itemFocusNode = FocusNode();
+
+  void triggerQuickAdd() {
+    if (_itemController.text.trim().isNotEmpty) {
+      _addItem();
+    } else {
+      _itemFocusNode.requestFocus();
+    }
+  }
   final _supabase = Supabase.instance.client;
   String _selectedKategorieDb = 'Alle';
   List<Map<String, dynamic>> _items = [];
@@ -5725,6 +5788,7 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
                 Expanded(
                   child: TextField(
                     controller: _itemController,
+                    focusNode: _itemFocusNode,
                     onSubmitted: (_) => _addItem(),
                     decoration: InputDecoration(
                       hintText: _s.t('Etwas hinzufügen...', 'Add an item...'),
@@ -5936,10 +6000,11 @@ class NotizenScreen extends StatefulWidget {
   });
 
   @override
-  State<NotizenScreen> createState() => _NotizenScreenState();
+  State<NotizenScreen> createState() => NotizenScreenState();
 }
 
-class _NotizenScreenState extends State<NotizenScreen> {
+class NotizenScreenState extends State<NotizenScreen> {
+  void openNewNoteEditor() => _openNoteEditor();
   List<Map<String, dynamic>> _notes = [];
   bool _isLoading = true;
 
@@ -6453,29 +6518,30 @@ class _NotizenScreenState extends State<NotizenScreen> {
             ],
           ),
         ),
-        Positioned(
-          right: 20,
-          bottom: 20,
-          child: GestureDetector(
-            onTap: () => _openNoteEditor(),
-            child: Container(
-              width: 42,
-              height: 42,
-              decoration: const BoxDecoration(
-                color: Color(0xFFF3D078),
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Color(0x221E222B),
-                    blurRadius: 8,
-                    offset: Offset(0, 3),
-                  ),
-                ],
+        if (widget.aiActive)
+          Positioned(
+            right: 20,
+            bottom: 20,
+            child: GestureDetector(
+              onTap: () => _openNoteEditor(),
+              child: Container(
+                width: 42,
+                height: 42,
+                decoration: const BoxDecoration(
+                  color: Color(0xFFF3D078),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Color(0x221E222B),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: const Icon(Icons.add, size: 22, color: Colors.black87),
               ),
-              child: const Icon(Icons.add, size: 22, color: Colors.black87),
             ),
           ),
-        ),
       ],
     );
   }
