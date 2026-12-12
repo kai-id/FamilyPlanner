@@ -1330,6 +1330,25 @@ class _SetupScreenState extends State<SetupScreen> {
 
 // ==================== KI- & OFFLINE-PARSER FÜR SPRACHEINGABE (DE + EN) ====================
 class VoiceCommandParser {
+  static String ensureWordSpacing(String input) {
+    var text = input.trim();
+    if (text.isEmpty) return text;
+
+    // 1. Trennt Kleinbuchstaben gefolgt von Großbuchstaben (z. B. "beiOma" -> "bei Oma")
+    text = text.replaceAllMapped(
+      RegExp(r'([a-zäöüß])([A-ZÄÖÜ])'),
+      (m) => '${m.group(1)} ${m.group(2)}',
+    );
+
+    // 2. Trennt typische deutsche Präpositionen/Artikel, wenn sie mitten im Wort kleben (z. B. "backenbei" -> "backen bei")
+    text = text.replaceAllMapped(
+      RegExp(r'([a-zäöüß]{3,})(bei|mit|zum|zur|ins|ans|im|am|vom|für|und|oder)(?=[A-ZÄÖÜ\s]|$)'),
+      (m) => '${m.group(1)} ${m.group(2)}',
+    );
+
+    return text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
   static String normalizeFamilyNamesInText(String input, List<FamilyMember> members) {
     if (members.isEmpty) return input;
     final words = input.split(RegExp(r'(\s+|(?=[,.!?])|(?<=[,.!?]))'));
@@ -1451,9 +1470,10 @@ RULES & REASONING STEPS:
    - Appointments, outings, doctor visits, birthdays, sports, school events.
    - Resolve relative dates ("morgen", "übermorgen", "nächsten Freitag", "am 15.", "in zwei Wochen") accurately relative to Today ($todayStr) as YYYY-MM-DD.
    - "uhrzeit": 24h HH:MM (e.g. "halb 4 nachmittags" -> "15:30", "8 Uhr früh" -> "08:00") or "$allDayStr" if no time is mentioned.
-   - Clean concise title without filler words.
+   - "titel": Natural German/English spelling with proper spaces between every word (e.g., "Plätzchen backen bei Oma", NEVER concatenated like "PlätzchenbackenbeiOma"). Even if the transcript misses spaces, restore proper word spacing.
 3. **Calendar Tasks / Reminders ("aufgaben")**:
    - Personal or family reminders / to-dos tied to a day/time (e.g. "Erinnere mich morgen früh um 8 daran, die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow YYYY-MM-DD, uhrzeit: "08:00").
+   - Always use proper spaces between words in "titel".
 4. **Shopping List ("einkauefe")**:
    - Split distinct products into separate array entries! Never lump two products into one item.
    - Keep quantities, units, and attributes attached to their product (e.g. "2 Liter Hafermilch und 500g Bio-Hackfleisch und Toast" -> 3 items: "2 Liter Hafermilch", "500g Bio-Hackfleisch", "Toast").
@@ -2425,10 +2445,9 @@ class _MainNavigationState extends State<MainNavigation> {
                         ),
                       ),
                     ),
-                    if (tempAiEnabled) ...[
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.all(10),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
                           color: const Color(0xFFF3D078).withOpacity(0.28),
                           borderRadius: BorderRadius.circular(12),
@@ -2481,17 +2500,16 @@ class _MainNavigationState extends State<MainNavigation> {
                                             ),
                                           ),
                                         ),
-                                        const Icon(Icons.copy_rounded, size: 14, color: Color(0xFFE56B55)),
-                                      ],
-                                    ),
+                                      const Icon(Icons.copy_rounded, size: 14, color: Color(0xFFE56B55)),
+                                    ],
                                   ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                     const Divider(height: 24),
                     SizedBox(
                       width: double.infinity,
@@ -2692,7 +2710,8 @@ class _MainNavigationState extends State<MainNavigation> {
   }
 
   Future<void> _handleVoiceText(String spokenText) async {
-    final correctedText = VoiceCommandParser.normalizeFamilyNamesInText(spokenText, _familyMembers);
+    final spacedText = VoiceCommandParser.ensureWordSpacing(spokenText);
+    final correctedText = VoiceCommandParser.normalizeFamilyNamesInText(spacedText, _familyMembers);
 
     if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
       setState(() {
@@ -2704,7 +2723,7 @@ class _MainNavigationState extends State<MainNavigation> {
       final existingNotes = await FamilyNotesStore.loadNotes(widget.familieCode);
 
       final aiResult = await VoiceCommandParser.parseWithGemini(
-        rawText: spokenText,
+        rawText: spacedText,
         apiKey: _geminiApiKey,
         activeTabIndex: _selectedIndex,
         familyMembers: _familyMembers,
@@ -2731,9 +2750,11 @@ class _MainNavigationState extends State<MainNavigation> {
 
             for (final t in termine) {
               final map = Map<String, dynamic>.from(t as Map);
-              final titel = VoiceCommandParser.normalizeFamilyNamesInText(
-                (map['titel'] ?? _s.t('Familientermin', 'Family Event')).toString(),
-                _familyMembers,
+              final titel = VoiceCommandParser.ensureWordSpacing(
+                VoiceCommandParser.normalizeFamilyNamesInText(
+                  (map['titel'] ?? _s.t('Familientermin', 'Family Event')).toString(),
+                  _familyMembers,
+                ),
               );
               final datum = (map['datum'] ?? '').toString();
               final uhrzeit = (map['uhrzeit'] ?? _s.t('Ganztägig', 'All day')).toString();
@@ -2772,9 +2793,11 @@ class _MainNavigationState extends State<MainNavigation> {
 
             for (final a in aufgaben) {
               final map = Map<String, dynamic>.from(a as Map);
-              final titel = VoiceCommandParser.normalizeFamilyNamesInText(
-                (map['titel'] ?? _s.t('Erinnerung', 'Reminder')).toString(),
-                _familyMembers,
+              final titel = VoiceCommandParser.ensureWordSpacing(
+                VoiceCommandParser.normalizeFamilyNamesInText(
+                  (map['titel'] ?? _s.t('Erinnerung', 'Reminder')).toString(),
+                  _familyMembers,
+                ),
               );
               final datum = (map['datum'] ?? '').toString();
               final uhrzeit = (map['uhrzeit'] ?? _s.t('Ganztägig', 'All day')).toString();
