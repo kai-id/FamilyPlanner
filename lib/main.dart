@@ -134,6 +134,14 @@ class FamilySettingsStore {
       if ((existingEinkauf as List).isNotEmpty) {
         return (exists: true, requiredPin: null, members: <FamilyMember>[]);
       }
+      final existingNotizen = await Supabase.instance.client
+          .from('familien_notizen')
+          .select('id')
+          .eq('familie_code', code)
+          .limit(1);
+      if ((existingNotizen as List).isNotEmpty) {
+        return (exists: true, requiredPin: null, members: <FamilyMember>[]);
+      }
     } catch (_) {
       // Fallback ohne Blockade bei Offline-Start
     }
@@ -1054,7 +1062,7 @@ class VoiceCommandParser {
     final now = DateTime.now();
     const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     final todayStr = '${weekdays[now.weekday - 1]}, ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
-    final tabHint = activeTabIndex == 0 ? 'Calendar' : 'Shopping';
+    final tabHint = activeTabIndex == 0 ? 'Calendar' : (activeTabIndex == 1 ? 'Shopping' : 'Notes');
     final memberNames = familyMembers.map((m) => m.name).join(', ');
     final allDayStr = isEn ? 'All day' : 'Ganztägig';
 
@@ -1066,9 +1074,10 @@ Speech transcript: "$rawText"
 IMPORTANT for name correction:
 Speech recognition often mishears family member names. Always map similar-sounding names in context to [$memberNames] and assign "person" to the matching member (fallback: "$defaultPerson").
 
-Extract calendar events ("termine") and shopping items ("einkauefe"), removing filler words.
+Extract calendar events ("termine"), shopping items ("einkauefe"), and family notes/ideas ("notizen"), removing filler words.
 Events: "datum" as YYYY-MM-DD, "uhrzeit" as HH:MM (24h) or "$allDayStr", "person" from [$memberNames]. Keep event title in the user's spoken language.
 Shopping: split items individually, keep quantities/types. "kategorie" must be one of: "Supermarkt", "Drogerie", "Bäcker".
+Notes: extract ideas, movie lists, vacation ideas, craft ideas or general notes into "notizen" with a short "titel", "inhalt" (content), and "kategorie" (e.g. "Allgemein", "Filme", "Urlaub", "Basteln").
 ''';
 
     final endpoints = [
@@ -1107,8 +1116,20 @@ Shopping: split items individually, keep quantities/types. "kategorie" must be o
             'required': ['name', 'kategorie'],
           },
         },
+        'notizen': {
+          'type': 'ARRAY',
+          'items': {
+            'type': 'OBJECT',
+            'properties': {
+              'titel': {'type': 'STRING'},
+              'inhalt': {'type': 'STRING'},
+              'kategorie': {'type': 'STRING'},
+            },
+            'required': ['titel', 'inhalt', 'kategorie'],
+          },
+        },
       },
-      'required': ['termine', 'einkauefe'],
+      'required': ['termine', 'einkauefe', 'notizen'],
     };
 
     String lastError = 'Unknown error';
@@ -1193,6 +1214,76 @@ Shopping: split items individually, keep quantities/types. "kategorie" must be o
     }
 
     return {'error': lastError};
+  }
+
+  static String detectIntentType(String raw, int activeTabIndex) {
+    final lower = raw.toLowerCase();
+    if (lower.startsWith('notiz') ||
+        lower.contains('notizen') ||
+        lower.startsWith('note') ||
+        lower.contains('filmidee') ||
+        lower.contains('familienfilm') ||
+        lower.contains('urlaubsidee') ||
+        lower.contains('bastelidee') ||
+        lower.startsWith('merk dir') ||
+        lower.startsWith('schreib auf')) {
+      return 'notiz';
+    }
+    if (lower.startsWith('termin') ||
+        lower.contains('kalender') ||
+        lower.startsWith('event') ||
+        lower.contains('calendar') ||
+        lower.startsWith('appointment')) {
+      return 'termin';
+    }
+    if (lower.startsWith('einkauf') ||
+        lower.contains('einkaufsliste') ||
+        lower.startsWith('kaufe ') ||
+        lower.startsWith('buy ') ||
+        lower.contains('shopping')) {
+      return 'einkauf';
+    }
+    final hasTime = RegExp(r'\b\d{1,2}(:\d{2}|\s*(uhr|am|pm))\b').hasMatch(lower);
+    final hasDayWord = RegExp(
+            r'\b(heute|morgen|übermorgen|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b')
+        .hasMatch(lower);
+    if (hasTime || hasDayWord) return 'termin';
+    if (activeTabIndex == 2) return 'notiz';
+    if (activeTabIndex == 1) return 'einkauf';
+    return 'termin';
+  }
+
+  static Map<String, String> parseNotiz(String raw, {bool isEn = false}) {
+    String cleaned = raw.trim();
+    cleaned = cleaned.replaceFirst(
+      RegExp(
+          r'^(bitte\s+|please\s+)?(neue\s+notiz|notiz|note|merk\s+dir|schreib\s+auf|unter)\s*:?\s*',
+          caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.trim();
+    if (cleaned.isEmpty) {
+      cleaned = isEn ? 'New note' : 'Neue Notiz';
+    }
+    final lower = cleaned.toLowerCase();
+    String kat = 'Allgemein';
+    String defaultTitle = isEn ? 'Quick Note' : 'Schnellnotiz';
+    if (lower.contains('film') || lower.contains('kino') || lower.contains('movie')) {
+      kat = 'Filme';
+      defaultTitle = isEn ? 'Family Movies' : 'Familienfilme';
+    } else if (lower.contains('urlaub') || lower.contains('reise') || lower.contains('vacation') || lower.contains('trip')) {
+      kat = 'Urlaub';
+      defaultTitle = isEn ? 'Vacation Ideas' : 'Urlaubsideen';
+    } else if (lower.contains('bastel') || lower.contains('diy') || lower.contains('craft')) {
+      kat = 'Basteln';
+      defaultTitle = isEn ? 'Craft Ideas' : 'Bastelideen';
+    }
+    final cap = cleaned[0].toUpperCase() + cleaned.substring(1);
+    return {
+      'titel': defaultTitle,
+      'inhalt': cap,
+      'kategorie': kat,
+    };
   }
 
   static bool isTerminCommand(String raw, int activeTabIndex) {
@@ -2125,8 +2216,9 @@ class _MainNavigationState extends State<MainNavigation> {
       if (aiResult != null && !aiResult.containsKey('error')) {
         final termine = (aiResult['termine'] as List<dynamic>?) ?? [];
         final einkauefe = (aiResult['einkauefe'] as List<dynamic>?) ?? [];
+        final notizen = (aiResult['notizen'] as List<dynamic>?) ?? [];
 
-        if (termine.isNotEmpty || einkauefe.isNotEmpty) {
+        if (termine.isNotEmpty || einkauefe.isNotEmpty || notizen.isNotEmpty) {
           try {
             final List<String> summaryParts = [];
             String? gcalWarning;
@@ -2194,11 +2286,34 @@ class _MainNavigationState extends State<MainNavigation> {
               summaryParts.add('${_s.t('Einkauf', 'Shopping')}: ${itemNames.join(', ')}');
             }
 
+            final List<String> noteTitles = [];
+            for (final n in notizen) {
+              final map = Map<String, dynamic>.from(n as Map);
+              final titel = (map['titel'] ?? _s.t('Notiz', 'Note')).toString().trim();
+              final inhalt = (map['inhalt'] ?? '').toString().trim();
+              final kat = (map['kategorie'] ?? 'Allgemein').toString().trim();
+              if (titel.isNotEmpty || inhalt.isNotEmpty) {
+                await FamilyNotesStore.addNote(
+                  familieCode: widget.familieCode,
+                  titel: titel.isEmpty ? _s.t('Notiz', 'Note') : titel,
+                  inhalt: inhalt,
+                  kategorie: kat.isEmpty ? 'Allgemein' : kat,
+                  autor: widget.meinName,
+                );
+                noteTitles.add(titel.isEmpty ? inhalt : titel);
+              }
+            }
+            if (noteTitles.isNotEmpty) {
+              summaryParts.add('${_s.t('Notiz', 'Note')}: ${noteTitles.join(', ')}');
+            }
+
             setState(() {
-              if (termine.isNotEmpty && einkauefe.isEmpty) {
+              if (termine.isNotEmpty && einkauefe.isEmpty && notizen.isEmpty) {
                 _selectedIndex = 0;
-              } else if (einkauefe.isNotEmpty && termine.isEmpty) {
+              } else if (einkauefe.isNotEmpty && termine.isEmpty && notizen.isEmpty) {
                 _selectedIndex = 1;
+              } else if (notizen.isNotEmpty && termine.isEmpty && einkauefe.isEmpty) {
+                _selectedIndex = 2;
               }
               _refreshTick++;
             });
@@ -2239,10 +2354,10 @@ class _MainNavigationState extends State<MainNavigation> {
       }
     }
 
-    final isTermin = VoiceCommandParser.isTerminCommand(correctedText, _selectedIndex);
+    final intentType = VoiceCommandParser.detectIntentType(correctedText, _selectedIndex);
 
     try {
-      if (isTermin) {
+      if (intentType == 'termin') {
         final parsed = VoiceCommandParser.parseTermin(correctedText, _familyMembers, widget.meinName, isEn: _isEn);
         final inserted = await _supabase
             .from('familien_termine')
@@ -2284,6 +2399,30 @@ class _MainNavigationState extends State<MainNavigation> {
               content: Text(_s.t(
                 'Termin gespeichert: ${parsed['titel']} (${parsed['person']}, ${parsed['uhrzeit']})$suffix',
                 'Event saved: ${parsed['titel']} (${parsed['person']}, ${parsed['uhrzeit']})$suffix',
+              )),
+            ),
+          );
+        }
+      } else if (intentType == 'notiz') {
+        final parsedNote = VoiceCommandParser.parseNotiz(correctedText, isEn: _isEn);
+        await FamilyNotesStore.addNote(
+          familieCode: widget.familieCode,
+          titel: parsedNote['titel']!,
+          inhalt: parsedNote['inhalt']!,
+          kategorie: parsedNote['kategorie']!,
+          autor: widget.meinName,
+        );
+        setState(() {
+          _selectedIndex = 2;
+          _refreshTick++;
+        });
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: const Color(0xFF1E222B),
+              content: Text(_s.t(
+                'Notiz gespeichert: ${parsedNote['titel']}',
+                'Note saved: ${parsedNote['titel']}',
               )),
             ),
           );
@@ -2350,21 +2489,33 @@ class _MainNavigationState extends State<MainNavigation> {
         aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
         onOpenSettings: _openSettingsDialog,
       ),
+      NotizenScreen(
+        key: ValueKey('not_${_refreshTick}_${widget.lang}'),
+        familieCode: widget.familieCode,
+        meinName: widget.meinName,
+        lang: widget.lang,
+        aiActive: _aiEnabled && _geminiApiKey.isNotEmpty,
+        onOpenSettings: _openSettingsDialog,
+      ),
     ];
 
     final displayTranscript = _combinedTranscript;
 
     return Scaffold(
+      extendBody: true,
       body: SafeArea(
         bottom: false,
         child: Stack(
           children: [
-            screens[_selectedIndex],
+            Padding(
+              padding: const EdgeInsets.only(bottom: 92),
+              child: screens[_selectedIndex],
+            ),
             if (_showVoiceOverlay)
               Positioned(
-                left: 20,
-                right: 20,
-                bottom: 16,
+                left: 16,
+                right: 16,
+                bottom: 96,
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
                   decoration: BoxDecoration(
@@ -2416,46 +2567,70 @@ class _MainNavigationState extends State<MainNavigation> {
           ],
         ),
       ),
-      bottomNavigationBar: Container(
-        decoration: const BoxDecoration(
-          color: Color(0xFF1E222B),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 24),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                _buildNavItem(Icons.calendar_today_rounded, _s.t('Kalender', 'Calendar'), 0),
-                GestureDetector(
-                  onTap: _toggleMicrophoneTap,
-                  onLongPressStart: (_) => _onMicHoldStart(),
-                  onLongPressEnd: (_) => _onMicHoldEnd(),
-                  onLongPressCancel: () => _onMicHoldEnd(),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    padding: EdgeInsets.all(_isListening ? 20 : 15),
-                    decoration: BoxDecoration(
-                      color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
-                      shape: BoxShape.circle,
-                      boxShadow: _isListening
-                          ? [BoxShadow(color: const Color(0xFFF3D078).withOpacity(0.55), blurRadius: 16, spreadRadius: 4)]
-                          : [],
-                    ),
-                    child: Icon(
-                      _isHoldingMic
-                          ? Icons.mic_rounded
-                          : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
-                      color: _isListening ? Colors.black87 : Colors.white,
-                      size: _isHoldingMic ? 30 : 26,
-                    ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          child: Row(
+            children: [
+              // Losgelöster Mikrofon-Kreis links an der Seite
+              GestureDetector(
+                onTap: _toggleMicrophoneTap,
+                onLongPressStart: (_) => _onMicHoldStart(),
+                onLongPressEnd: (_) => _onMicHoldEnd(),
+                onLongPressCancel: () => _onMicHoldEnd(),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    color: _isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55),
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: (_isListening ? const Color(0xFFF3D078) : const Color(0xFFE56B55)).withOpacity(0.42),
+                        blurRadius: 16,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    _isHoldingMic
+                        ? Icons.mic_rounded
+                        : (_isListening ? Icons.stop_rounded : Icons.mic_none_rounded),
+                    color: _isListening ? Colors.black87 : Colors.white,
+                    size: _isHoldingMic ? 30 : 26,
                   ),
                 ),
-                _buildNavItem(Icons.shopping_bag_outlined, _s.t('Einkauf', 'Shopping'), 1),
-              ],
-            ),
+              ),
+              const SizedBox(width: 12),
+              // Frei schwebende Navigationsleiste mit 3 Icons
+              Expanded(
+                child: Container(
+                  height: 64,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1E222B),
+                    borderRadius: BorderRadius.circular(32),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x331E222B),
+                        blurRadius: 18,
+                        offset: Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _buildNavItem(Icons.calendar_today_rounded, _s.t('Kalender', 'Calendar'), 0),
+                      _buildNavItem(Icons.shopping_bag_outlined, _s.t('Einkauf', 'Shopping'), 1),
+                      _buildNavItem(Icons.sticky_note_2_outlined, _s.t('Notizen', 'Notes'), 2),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -2464,25 +2639,39 @@ class _MainNavigationState extends State<MainNavigation> {
 
   Widget _buildNavItem(IconData icon, String label, int index) {
     final isSelected = _selectedIndex == index;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => setState(() => _selectedIndex = index),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: isSelected ? Colors.white : Colors.white54, size: 24),
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                color: isSelected ? Colors.white : Colors.white54,
-                fontSize: 12,
-                fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => _selectedIndex = index),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          decoration: BoxDecoration(
+            color: isSelected ? Colors.white.withOpacity(0.12) : Colors.transparent,
+            borderRadius: BorderRadius.circular(24),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                color: isSelected ? const Color(0xFFF3D078) : Colors.white60,
+                size: 21,
               ),
-            ),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: isSelected ? Colors.white : Colors.white60,
+                  fontSize: 11,
+                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -4136,6 +4325,553 @@ class _EinkaufScreenState extends State<EinkaufScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+
+// ==================== FAMILIEN-NOTIZEN SPEICHER (CLOUD + LOKALER FALLBACK) ====================
+class FamilyNotesStore {
+  static String _cacheKey(String familieCode) => 'family_notes_cache_v1_$familieCode';
+
+  static Future<List<Map<String, dynamic>>> loadNotes(String familieCode) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      final response = await Supabase.instance.client
+          .from('familien_notizen')
+          .select()
+          .eq('familie_code', familieCode)
+          .order('erstellt_am', ascending: false);
+
+      final list = List<Map<String, dynamic>>.from(response);
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
+      return list;
+    } catch (_) {
+      final raw = prefs.getString(_cacheKey(familieCode));
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw) as List<dynamic>;
+          return decoded.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+        } catch (_) {}
+      }
+      return [];
+    }
+  }
+
+  static Future<void> addNote({
+    required String familieCode,
+    required String titel,
+    required String inhalt,
+    required String kategorie,
+    required String autor,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final newEntry = <String, dynamic>{
+      'familie_code': familieCode,
+      'titel': titel,
+      'inhalt': inhalt,
+      'kategorie': kategorie,
+      'autor': autor,
+      'erstellt_am': nowIso,
+    };
+
+    try {
+      await Supabase.instance.client.from('familien_notizen').insert(newEntry);
+    } catch (_) {
+      // Lokaler Fallback, falls Tabelle familien_notizen in Supabase noch nicht angelegt wurde
+      final current = await loadNotes(familieCode);
+      newEntry['id'] = 'local_${DateTime.now().millisecondsSinceEpoch}';
+      current.insert(0, newEntry);
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+    }
+  }
+
+  static Future<void> updateNote({
+    required String familieCode,
+    required dynamic id,
+    required String titel,
+    required String inhalt,
+    required String kategorie,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      await Supabase.instance.client.from('familien_notizen').update({
+        'titel': titel,
+        'inhalt': inhalt,
+        'kategorie': kategorie,
+      }).eq('id', id);
+    } catch (_) {
+      final current = await loadNotes(familieCode);
+      for (final n in current) {
+        if ('${n['id']}' == '$id') {
+          n['titel'] = titel;
+          n['inhalt'] = inhalt;
+          n['kategorie'] = kategorie;
+        }
+      }
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+    }
+  }
+
+  static Future<void> deleteNote({
+    required String familieCode,
+    required dynamic id,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      await Supabase.instance.client.from('familien_notizen').delete().eq('id', id);
+    } catch (_) {}
+    final current = await loadNotes(familieCode);
+    current.removeWhere((n) => '${n['id']}' == '$id');
+    await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
+  }
+}
+
+// ==================== NOTIZEN SCREEN (FILME, URLAUB, BASTELN & MEHR) ====================
+class NotizenScreen extends StatefulWidget {
+  final String familieCode;
+  final String meinName;
+  final String lang;
+  final bool aiActive;
+  final VoidCallback onOpenSettings;
+
+  const NotizenScreen({
+    super.key,
+    required this.familieCode,
+    required this.meinName,
+    required this.lang,
+    required this.aiActive,
+    required this.onOpenSettings,
+  });
+
+  @override
+  State<NotizenScreen> createState() => _NotizenScreenState();
+}
+
+class _NotizenScreenState extends State<NotizenScreen> {
+  String _selectedKategorieDb = 'Alle';
+  List<Map<String, dynamic>> _notes = [];
+  bool _isLoading = true;
+
+  bool get _isEn => widget.lang == 'en';
+  AppStrings get _s => AppStrings(_isEn);
+
+  static const List<String> _kategorienDb = ['Alle', 'Filme', 'Urlaub', 'Basteln', 'Allgemein'];
+
+  String _katDisplay(String dbKey) {
+    switch (dbKey) {
+      case 'Alle':
+        return _s.t('Alle', 'All');
+      case 'Filme':
+        return _s.t('Familienfilme', 'Family Movies');
+      case 'Urlaub':
+        return _s.t('Urlaubsideen', 'Vacation Ideas');
+      case 'Basteln':
+        return _s.t('Bastelideen', 'Craft Ideas');
+      case 'Allgemein':
+        return _s.t('Allgemein', 'General');
+      default:
+        return dbKey;
+    }
+  }
+
+  Color _katColor(String dbKey) {
+    switch (dbKey) {
+      case 'Filme':
+        return const Color(0xFFE56B55);
+      case 'Urlaub':
+        return const Color(0xFF2E8B57);
+      case 'Basteln':
+        return const Color(0xFFE5A93C);
+      default:
+        return const Color(0xFF3B82F6);
+    }
+  }
+
+  IconData _katIcon(String dbKey) {
+    switch (dbKey) {
+      case 'Filme':
+        return Icons.movie_outlined;
+      case 'Urlaub':
+        return Icons.flight_takeoff_rounded;
+      case 'Basteln':
+        return Icons.palette_outlined;
+      default:
+        return Icons.sticky_note_2_outlined;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchNotes();
+  }
+
+  Future<void> _fetchNotes() async {
+    setState(() => _isLoading = true);
+    final loaded = await FamilyNotesStore.loadNotes(widget.familieCode);
+    if (mounted) {
+      setState(() {
+        _notes = loaded;
+        _isLoading = false;
+      });
+    }
+  }
+
+  void _openNoteEditor({Map<String, dynamic>? existing}) {
+    final isEdit = existing != null;
+    final titelCtrl = TextEditingController(text: existing?['titel']?.toString() ?? '');
+    final inhaltCtrl = TextEditingController(text: existing?['inhalt']?.toString() ?? '');
+    String chosenKat = (existing?['kategorie']?.toString() ??
+            (_selectedKategorieDb == 'Alle' ? 'Allgemein' : _selectedKategorieDb))
+        .trim();
+    if (!_kategorienDb.contains(chosenKat) || chosenKat == 'Alle') {
+      chosenKat = 'Allgemein';
+    }
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFFF6F4EE),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            isEdit
+                ? _s.t('Notiz bearbeiten', 'Edit Note')
+                : _s.t('Neue Familiennotiz', 'New Family Note'),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _s.t('KATEGORIE', 'CATEGORY'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: ['Filme', 'Urlaub', 'Basteln', 'Allgemein'].map((kat) {
+                      final active = chosenKat == kat;
+                      final col = _katColor(kat);
+                      return ChoiceChip(
+                        avatar: Icon(_katIcon(kat), size: 15, color: active ? Colors.white : col),
+                        label: Text(
+                          _katDisplay(kat),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: active ? Colors.white : Colors.black87,
+                          ),
+                        ),
+                        selected: active,
+                        selectedColor: col,
+                        backgroundColor: Colors.white,
+                        onSelected: (_) => setDialogState(() => chosenKat = kat),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: titelCtrl,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Titel (z. B. Familienfilme)', 'Title (e.g. Family Movies)'),
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: inhaltCtrl,
+                    minLines: 4,
+                    maxLines: 8,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Ideen, Filme oder Punkte...', 'Ideas, movies, or items...'),
+                      alignLabelWithHint: true,
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFF3D078),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onPressed: () async {
+                final t = titelCtrl.text.trim();
+                final c = inhaltCtrl.text.trim();
+                if (t.isEmpty && c.isEmpty) return;
+                Navigator.pop(ctx);
+
+                final finalTitle = t.isEmpty ? _katDisplay(chosenKat) : t;
+                if (isEdit) {
+                  await FamilyNotesStore.updateNote(
+                    familieCode: widget.familieCode,
+                    id: existing['id'],
+                    titel: finalTitle,
+                    inhalt: c,
+                    kategorie: chosenKat,
+                  );
+                } else {
+                  await FamilyNotesStore.addNote(
+                    familieCode: widget.familieCode,
+                    titel: finalTitle,
+                    inhalt: c,
+                    kategorie: chosenKat,
+                    autor: widget.meinName,
+                  );
+                }
+                await _fetchNotes();
+              },
+              child: Text(
+                _s.t('Speichern', 'Save'),
+                style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _deleteNote(Map<String, dynamic> note) async {
+    setState(() {
+      _notes.removeWhere((n) => '${n['id']}' == '${note['id']}');
+    });
+    await FamilyNotesStore.deleteNote(
+      familieCode: widget.familieCode,
+      id: note['id'],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final filtered = _selectedKategorieDb == 'Alle'
+        ? _notes
+        : _notes.where((n) => (n['kategorie'] ?? 'Allgemein') == _selectedKategorieDb).toList();
+
+    return Stack(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    _s.t('Notizen.', 'Notes.'),
+                    style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                  ),
+                  Row(
+                    children: [
+                      if (widget.aiActive)
+                        Container(
+                          margin: const EdgeInsets.only(right: 4),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(color: const Color(0xFFF3D078), borderRadius: BorderRadius.circular(12)),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.auto_awesome, size: 12, color: Colors.black87),
+                              const SizedBox(width: 3),
+                              Text(_s.t('KI', 'AI'), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            ],
+                          ),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.refresh_rounded, size: 22),
+                        onPressed: _fetchNotes,
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.settings_outlined, size: 22),
+                        onPressed: widget.onOpenSettings,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              Text(
+                _s.t(
+                  '${_notes.length} Notizen • Code: ${widget.familieCode}',
+                  '${_notes.length} notes • Code: ${widget.familieCode}',
+                ),
+                style: const TextStyle(color: Colors.black54, fontSize: 13),
+              ),
+              const SizedBox(height: 14),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: _kategorienDb.map((katDb) {
+                    final active = _selectedKategorieDb == katDb;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(_katDisplay(katDb)),
+                        selected: active,
+                        selectedColor: const Color(0xFFE5DFD3),
+                        backgroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                        onSelected: (_) => setState(() => _selectedKategorieDb = katDb),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Expanded(
+                child: _isLoading
+                    ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                    : RefreshIndicator(
+                        onRefresh: _fetchNotes,
+                        child: filtered.isEmpty
+                            ? ListView(
+                                children: [
+                                  const SizedBox(height: 100),
+                                  Center(
+                                    child: Text(
+                                      _s.t(
+                                        'Noch keine Notizen vorhanden.
+Tippe unten rechts auf +, um z. B. „Familienfilme“,
+„Urlaubsideen“ oder „Bastelideen“ anzulegen!',
+                                        'No notes yet.
+Tap + below to add ideas like "Family Movies",
+"Vacation Ideas", or "Craft Ideas"!',
+                                      ),
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(color: Colors.black45, height: 1.4),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : ListView.builder(
+                                padding: const EdgeInsets.only(bottom: 72),
+                                itemCount: filtered.length,
+                                itemBuilder: (context, index) {
+                                  final note = filtered[index];
+                                  final kat = (note['kategorie'] ?? 'Allgemein').toString();
+                                  final katCol = _katColor(kat);
+                                  final titel = (note['titel'] ?? '').toString();
+                                  final inhalt = (note['inhalt'] ?? '').toString();
+                                  final autor = (note['autor'] ?? '').toString();
+
+                                  return GestureDetector(
+                                    onTap: () => _openNoteEditor(existing: note),
+                                    child: Container(
+                                      margin: const EdgeInsets.only(bottom: 10),
+                                      padding: const EdgeInsets.all(14),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white,
+                                        borderRadius: BorderRadius.circular(18),
+                                        border: Border(
+                                          left: BorderSide(color: katCol, width: 4),
+                                        ),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: katCol.withOpacity(0.14),
+                                                  borderRadius: BorderRadius.circular(10),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Icon(_katIcon(kat), size: 13, color: katCol),
+                                                    const SizedBox(width: 4),
+                                                    Text(
+                                                      _katDisplay(kat),
+                                                      style: TextStyle(
+                                                        fontSize: 11,
+                                                        fontWeight: FontWeight.w700,
+                                                        color: katCol,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const Spacer(),
+                                              if (autor.isNotEmpty)
+                                                Text(
+                                                  autor,
+                                                  style: const TextStyle(fontSize: 11, color: Colors.black45),
+                                                ),
+                                              const SizedBox(width: 4),
+                                              GestureDetector(
+                                                onTap: () => _deleteNote(note),
+                                                child: const Padding(
+                                                  padding: EdgeInsets.all(4),
+                                                  child: Icon(Icons.delete_outline, size: 19, color: Colors.black38),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 8),
+                                          Text(
+                                            titel,
+                                            style: const TextStyle(
+                                              fontSize: 16,
+                                              fontWeight: FontWeight.w800,
+                                              color: Color(0xFF1E222B),
+                                            ),
+                                          ),
+                                          if (inhalt.isNotEmpty) ...[
+                                            const SizedBox(height: 6),
+                                            Text(
+                                              inhalt,
+                                              style: const TextStyle(
+                                                fontSize: 13.5,
+                                                height: 1.35,
+                                                color: Colors.black87,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        Positioned(
+          right: 20,
+          bottom: 12,
+          child: FloatingActionButton(
+            backgroundColor: const Color(0xFFF3D078),
+            shape: const CircleBorder(),
+            onPressed: () => _openNoteEditor(),
+            child: const Icon(Icons.add, color: Colors.black87),
+          ),
+        ),
+      ],
     );
   }
 }
