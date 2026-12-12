@@ -16,7 +16,7 @@ jobs:
       - name: Projekt-Struktur erstellen & Plugins hinzufügen
         run: |
           flutter create . --platforms=android --project-name familienplaner
-          flutter pub add supabase_flutter shared_preferences
+          flutter pub add supabase_flutter shared_preferences cryptography flutter_secure_storage
           flutter pub add --dev flutter_launcher_icons
       - name: App-Icon generieren
         run: |
@@ -27,7 +27,7 @@ jobs:
             ios: false
             image_path: "assets/icon.png"
             adaptive_icon_background: "#F6F4EE"
-            adaptive_icon_foreground: "assets/icon.png"
+            adaptive_icon_foreground: "#F6F4EE"
           EOF
           dart run flutter_launcher_icons
       - name: APK bauen
