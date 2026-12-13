@@ -27,7 +27,7 @@ jobs:
             ios: false
             image_path: "assets/icon.png"
             adaptive_icon_background: "#F6F4EE"
-            adaptive_icon_foreground: "#F6F4EE"
+            adaptive_icon_foreground: "assets/icon.png"
           EOF
           dart run flutter_launcher_icons
       - name: APK bauen
