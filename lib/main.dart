@@ -17,7 +17,7 @@ String? startupError;
 // ==================== SECURE STORAGE (ANDROID KEYSTORE) ====================
 class SecureVault {
   static const FlutterSecureStorage _storage = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    aOptions: AndroidOptions(),
   );
 
   static Future<String?> read(String key) async {
@@ -65,7 +65,7 @@ class FamilyCrypto {
       macAlgorithm: Hmac.sha256(),
       iterations: 60000,
       bits: 256,
-    );
+Op    );
     final salt = utf8.encode('family_planner_e2ee_salt_v1_$cleanCode');
     final secret = utf8.encode('$cleanCode:$cleanPin');
     final derived = await pbkdf2.deriveKey(
