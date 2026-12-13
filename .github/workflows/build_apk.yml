@@ -1,4 +1,4 @@
-name: Build Android APK & AAB
+name: Build Signed Android APK & AAB
 
 on:
   push:
@@ -13,15 +13,89 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+
       - name: Projekt-Struktur erstellen & Plugins hinzufügen
         run: |
           flutter create . --platforms=android --org io.github.kai_id --project-name familienplaner
+          rm -rf android/app/src/main/kotlin/com/example
           if [ -f "MainActivity.kt" ]; then
             mkdir -p android/app/src/main/kotlin/io/github/kai_id/familienplaner
             cp MainActivity.kt android/app/src/main/kotlin/io/github/kai_id/familienplaner/MainActivity.kt
           fi
           flutter pub add supabase_flutter shared_preferences cryptography flutter_secure_storage
           flutter pub add --dev flutter_launcher_icons
+
+      - name: Release-Signing einrichten
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+
+          cat << EOF > android/key.properties
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+
+          python3 - << 'PY'
+          from pathlib import Path
+
+          kts_path = Path("android/app/build.gradle.kts")
+          gradle_path = Path("android/app/build.gradle")
+
+          if kts_path.exists():
+              txt = kts_path.read_text()
+              header = '''import java.util.Properties
+          import java.io.FileInputStream
+
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+          '''
+              signing_block = '''
+              signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties.getProperty("keyAlias")
+                      keyPassword = keystoreProperties.getProperty("keyPassword")
+                      storeFile = keystoreProperties.getProperty("storeFile")?.let { file(it) }
+                      storePassword = keystoreProperties.getProperty("storePassword")
+                  }
+              }
+          '''
+              txt = header + "\n" + txt
+              txt = txt.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+              txt = txt.replace("signingConfig = signingConfigs.getByName(\"debug\")", "signingConfig = signingConfigs.getByName(\"release\")")
+              kts_path.write_text(txt)
+          elif gradle_path.exists():
+              txt = gradle_path.read_text()
+              header = '''def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+          }
+          '''
+              signing_block = '''
+              signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile keystoreProperties['storeFile'] ? file(keystoreProperties['storeFile']) : null
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+          '''
+              txt = header + "\n" + txt
+              txt = txt.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+              txt = txt.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+              gradle_path.write_text(txt)
+          PY
+
       - name: App-Icon generieren
         run: |
           cat << 'EOF' >> pubspec.yaml
@@ -34,18 +108,22 @@ jobs:
             adaptive_icon_foreground: "assets/icon.png"
           EOF
           dart run flutter_launcher_icons
-      - name: APK & App Bundle (.aab) bauen
+
+      - name: Signierte APK & AAB bauen
         run: |
           flutter pub get
           flutter build apk --release
           flutter build appbundle --release
+
       - name: APK zum Download bereitstellen
         uses: actions/upload-artifact@v4
         with:
           name: Familien-App-APK
           path: build/app/outputs/flutter-apk/app-release.apk
+
       - name: App Bundle (.aab) für Play Store bereitstellen
         uses: actions/upload-artifact@v4
         with:
           name: Familien-App-AAB
           path: build/app/outputs/bundle/release/app-release.aab
+          
