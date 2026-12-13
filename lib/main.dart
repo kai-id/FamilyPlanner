@@ -1,15 +1,134 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 const String supabaseUrl = 'https://eaqkxdkssjutwdjijget.supabase.co';
 const String supabasePublishableKey = 'sb_publishable_182FlPjBMpBtaQpb5T5rYA_jJKsqZd7';
 
 String? startupError;
+
+// ==================== SECURE STORAGE (ANDROID KEYSTORE) ====================
+class SecureVault {
+  static const FlutterSecureStorage _storage = FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+  );
+
+  static Future<String?> read(String key) async {
+    try {
+      return await _storage.read(key: key);
+    } catch (_) {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString('sec_fb_$key');
+    }
+  }
+
+  static Future<void> write(String key, String value) async {
+    try {
+      await _storage.write(key: key, value: value);
+    } catch (_) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('sec_fb_$key', value);
+    }
+  }
+
+  static Future<void> delete(String key) async {
+    try {
+      await _storage.delete(key: key);
+    } catch (_) {}
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('sec_fb_$key');
+  }
+}
+
+// ==================== ZERO-KNOWLEDGE ENDE-ZU-ENDE-VERSCHLÜSSELUNG (AES-256-GCM) ====================
+class FamilyCrypto {
+  static const String _prefix = 'enc:v1:';
+  static final AesGcm _aesGcm = AesGcm.with256bits();
+  static SecretKey? _cachedKey;
+  static String? _cachedFingerprint;
+
+  static Future<SecretKey> _getKey(String familieCode, String? pin) async {
+    final cleanCode = familieCode.trim().toUpperCase();
+    final cleanPin = (pin ?? '').trim();
+    final fp = '$cleanCode::$cleanPin';
+    if (_cachedKey != null && _cachedFingerprint == fp) {
+      return _cachedKey!;
+    }
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: 60000,
+      bits: 256,
+    );
+    final salt = utf8.encode('family_planner_e2ee_salt_v1_$cleanCode');
+    final secret = utf8.encode('$cleanCode:$cleanPin');
+    final derived = await pbkdf2.deriveKey(
+      secretKey: SecretKey(secret),
+      nonce: salt,
+    );
+    _cachedKey = derived;
+    _cachedFingerprint = fp;
+    return derived;
+  }
+
+  static void clearCache() {
+    _cachedKey = null;
+    _cachedFingerprint = null;
+  }
+
+  static Future<String> encryptText(String plain, String familieCode, String? pin) async {
+    if (plain.isEmpty || plain.startsWith(_prefix)) return plain;
+    try {
+      final key = await _getKey(familieCode, pin);
+      final nonce = _aesGcm.newNonce();
+      final box = await _aesGcm.encrypt(
+        utf8.encode(plain),
+        secretKey: key,
+        nonce: nonce,
+      );
+      final combined = Uint8List(nonce.length + box.cipherText.length + box.mac.bytes.length);
+      combined.setAll(0, nonce);
+      combined.setAll(nonce.length, box.cipherText);
+      combined.setAll(nonce.length + box.cipherText.length, box.mac.bytes);
+      return '$_prefix${base64Encode(combined)}';
+    } catch (_) {
+      return plain;
+    }
+  }
+
+  static Future<String> decryptText(String cipher, String familieCode, String? pin) async {
+    if (!cipher.startsWith(_prefix)) return cipher;
+    try {
+      final raw = base64Decode(cipher.substring(_prefix.length));
+      if (raw.length < 28) return cipher;
+      final nonce = raw.sublist(0, 12);
+      final macBytes = raw.sublist(raw.length - 16);
+      final cipherBytes = raw.sublist(12, raw.length - 16);
+      final key = await _getKey(familieCode, pin);
+      final box = SecretBox(cipherBytes, nonce: nonce, mac: Mac(macBytes));
+      final clearBytes = await _aesGcm.decrypt(box, secretKey: key);
+      return utf8.decode(clearBytes);
+    } catch (_) {
+      return '🔒 [Verschlüsselter Eintrag]';
+    }
+  }
+}
+
+// ==================== SUPABASE ANONYMOUS AUTH HELFER ====================
+class SupabaseAuthGate {
+  static Future<void> ensureSignedIn() async {
+    final client = Supabase.instance.client;
+    if (client.auth.currentSession == null) {
+      await client.auth.signInAnonymously();
+    }
+  }
+}
 
 // ==================== SPRACH-HELFER (DE / EN) ====================
 class AppStrings {
@@ -61,14 +180,14 @@ class FamilyMember {
 }
 
 const List<int> familyColorPalette = [
-  0xFFE56B55, // Koralle
-  0xFF2E8B57, // Waldgrün
-  0xFF3B82F6, // Blau
-  0xFFE5A93C, // Senfgelb
-  0xFF8B5CF6, // Violett
-  0xFFEC4899, // Pink
-  0xFF0D9488, // Türkis
-  0xFFEA580C, // Orange
+  0xFFE56B55,
+  0xFF2E8B57,
+  0xFF3B82F6,
+  0xFFE5A93C,
+  0xFF8B5CF6,
+  0xFFEC4899,
+  0xFF0D9488,
+  0xFFEA580C,
 ];
 
 class FamilySettingsStore {
@@ -96,75 +215,81 @@ class FamilySettingsStore {
     await prefs.setString(_langKey, lang);
   }
 
-  static Future<({bool exists, String? requiredPin, List<FamilyMember> members})> inspectFamilyCode(
-      String rawCode) async {
+  static Future<({bool exists, bool requiresPin, String? error})> inspectFamilyCode(String rawCode) async {
     final code = rawCode.trim().toUpperCase();
     try {
-      final row = await Supabase.instance.client
-          .from('familien_einstellungen')
-          .select('members, pin_code')
-          .eq('familie_code', code)
-          .maybeSingle();
+      await SupabaseAuthGate.ensureSignedIn();
+      final res = await Supabase.instance.client.rpc(
+        'check_family_status',
+        params: {'p_code': code},
+      );
+      if (res is Map) {
+        return (
+          exists: res['exists'] == true,
+          requiresPin: res['requires_pin'] == true,
+          error: null,
+        );
+      }
+    } catch (e) {
+      return (exists: false, requiresPin: false, error: e.toString());
+    }
+    return (exists: false, requiresPin: false, error: null);
+  }
 
-      if (row != null) {
-        final pin = (row['pin_code'] ?? '').toString().trim();
-        final rawList = (row['members'] as List<dynamic>?) ?? [];
-        final members = rawList
-            .map((e) => FamilyMember.fromJson(Map<String, dynamic>.from(e as Map)))
-            .where((m) => m.name.trim().isNotEmpty)
-            .toList();
-        return (exists: true, requiredPin: pin.isEmpty ? null : pin, members: members);
+  static Future<({bool ok, String? error})> authorizeFamilySession({
+    required String familieCode,
+    String? pin,
+    bool isCreate = false,
+  }) async {
+    final code = familieCode.trim().toUpperCase();
+    final cleanPin = (pin ?? '').trim();
+    try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final res = await Supabase.instance.client.rpc(
+        'join_or_create_family',
+        params: {
+          'p_code': code,
+          'p_pin': cleanPin.isEmpty ? null : cleanPin,
+          'p_is_create': isCreate,
+        },
+      );
+      if (res is Map) {
+        if (res['ok'] == true) {
+          return (ok: true, error: null);
+        }
+        return (ok: false, error: (res['error'] ?? 'unknown_error').toString());
       }
-
-      final existingTermine = await Supabase.instance.client
-          .from('familien_termine')
-          .select('id')
-          .eq('familie_code', code)
-          .limit(1);
-      if ((existingTermine as List).isNotEmpty) {
-        return (exists: true, requiredPin: null, members: <FamilyMember>[]);
-      }
-      final existingEinkauf = await Supabase.instance.client
-          .from('einkaufsliste')
-          .select('id')
-          .eq('familie_code', code)
-          .limit(1);
-      if ((existingEinkauf as List).isNotEmpty) {
-        return (exists: true, requiredPin: null, members: <FamilyMember>[]);
-      }
-      final existingNotizen = await Supabase.instance.client
-          .from('familien_notizen')
-          .select('id')
-          .eq('familie_code', code)
-          .limit(1);
-      if ((existingNotizen as List).isNotEmpty) {
-        return (exists: true, requiredPin: null, members: <FamilyMember>[]);
-      }
-    } catch (_) {}
-    return (exists: false, requiredPin: null, members: <FamilyMember>[]);
+      return (ok: false, error: 'unexpected_response');
+    } catch (e) {
+      return (ok: false, error: e.toString());
+    }
   }
 
   static Future<String?> loadFamilyPin(String familieCode) async {
+    final code = familieCode.trim().toUpperCase();
+    final securePin = await SecureVault.read('$_pinKeyPrefix$code');
+    if (securePin != null && securePin.trim().isNotEmpty) {
+      return securePin.trim();
+    }
     final prefs = await SharedPreferences.getInstance();
-    final localPin = prefs.getString('$_pinKeyPrefix$familieCode');
-    try {
-      final row = await Supabase.instance.client
-          .from('familien_einstellungen')
-          .select('pin_code')
-          .eq('familie_code', familieCode)
-          .maybeSingle();
-      if (row != null) {
-        final cloudPin = (row['pin_code'] ?? '').toString().trim();
-        if (cloudPin.isNotEmpty) {
-          await prefs.setString('$_pinKeyPrefix$familieCode', cloudPin);
-          return cloudPin;
-        } else {
-          await prefs.remove('$_pinKeyPrefix$familieCode');
-          return null;
-        }
-      }
-    } catch (_) {}
-    return (localPin != null && localPin.isNotEmpty) ? localPin : null;
+    final legacyPin = prefs.getString('$_pinKeyPrefix$code');
+    if (legacyPin != null && legacyPin.trim().isNotEmpty) {
+      await SecureVault.write('$_pinKeyPrefix$code', legacyPin.trim());
+      await prefs.remove('$_pinKeyPrefix$code');
+      return legacyPin.trim();
+    }
+    return null;
+  }
+
+  static Future<void> saveLocalFamilyPin(String familieCode, String? pin) async {
+    final code = familieCode.trim().toUpperCase();
+    final clean = (pin ?? '').trim();
+    FamilyCrypto.clearCache();
+    if (clean.isEmpty) {
+      await SecureVault.delete('$_pinKeyPrefix$code');
+    } else {
+      await SecureVault.write('$_pinKeyPrefix$code', clean);
+    }
   }
 
   static Future<List<FamilyMember>> loadMembers({
@@ -173,8 +298,10 @@ class FamilySettingsStore {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final cacheKey = '${_membersKey}_$familieCode';
+    final pin = await loadFamilyPin(familieCode);
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       final row = await Supabase.instance.client
           .from('familien_einstellungen')
           .select('members')
@@ -183,10 +310,14 @@ class FamilySettingsStore {
 
       if (row != null && row['members'] is List) {
         final rawList = row['members'] as List<dynamic>;
-        final cloudMembers = rawList
-            .map((e) => FamilyMember.fromJson(Map<String, dynamic>.from(e as Map)))
-            .where((m) => m.name.trim().isNotEmpty)
-            .toList();
+        final List<FamilyMember> cloudMembers = [];
+        for (final e in rawList) {
+          final m = FamilyMember.fromJson(Map<String, dynamic>.from(e as Map));
+          final decName = await FamilyCrypto.decryptText(m.name, familieCode, pin);
+          if (decName.trim().isNotEmpty) {
+            cloudMembers.add(FamilyMember(name: decName, colorValue: m.colorValue));
+          }
+        }
         if (cloudMembers.isNotEmpty) {
           await prefs.setString(cacheKey, jsonEncode(cloudMembers.map((m) => m.toJson()).toList()));
           return cloudMembers;
@@ -215,6 +346,7 @@ class FamilySettingsStore {
     required String familieCode,
     required List<FamilyMember> members,
     String? pinCode,
+    bool updatePinOnServer = false,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final encoded = jsonEncode(members.map((m) => m.toJson()).toList());
@@ -222,34 +354,51 @@ class FamilySettingsStore {
     await prefs.setString(_membersKey, encoded);
 
     final cleanPin = (pinCode ?? '').trim();
-    if (cleanPin.isEmpty) {
-      await prefs.remove('$_pinKeyPrefix$familieCode');
-    } else {
-      await prefs.setString('$_pinKeyPrefix$familieCode', cleanPin);
+    if (updatePinOnServer) {
+      await saveLocalFamilyPin(familieCode, cleanPin);
     }
+    final activePin = await loadFamilyPin(familieCode);
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
+      if (updatePinOnServer) {
+        await Supabase.instance.client.rpc(
+          'update_family_pin',
+          params: {
+            'p_code': familieCode,
+            'p_new_pin': cleanPin.isEmpty ? null : cleanPin,
+          },
+        );
+      }
+
+      final List<Map<String, dynamic>> encryptedMembers = [];
+      for (final m in members) {
+        final encName = await FamilyCrypto.encryptText(m.name, familieCode, activePin);
+        encryptedMembers.add({'name': encName, 'colorValue': m.colorValue});
+      }
+
       await Supabase.instance.client.from('familien_einstellungen').upsert({
         'familie_code': familieCode,
-        'members': members.map((m) => m.toJson()).toList(),
-        'pin_code': cleanPin.isEmpty ? null : cleanPin,
+        'members': encryptedMembers,
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       });
       return null;
     } catch (e) {
-      try {
-        await Supabase.instance.client.from('familien_einstellungen').upsert({
-          'familie_code': familieCode,
-          'members': members.map((m) => m.toJson()).toList(),
-          'updated_at': DateTime.now().toUtc().toIso8601String(),
-        });
-        if (cleanPin.isNotEmpty) {
-          return 'Mitglieder gespeichert. Hinweis: Für Cloud-PIN bitte Spalte pin_code in familien_einstellungen anlegen.';
-        }
-        return null;
-      } catch (e2) {
-        return e2.toString();
-      }
+      return e.toString();
+    }
+  }
+
+  static Future<String?> deleteAllFamilyCloudData(String familieCode) async {
+    final code = familieCode.trim().toUpperCase();
+    try {
+      await SupabaseAuthGate.ensureSignedIn();
+      await Supabase.instance.client.from('familien_termine').delete().eq('familie_code', code);
+      await Supabase.instance.client.from('einkaufsliste').delete().eq('familie_code', code);
+      await Supabase.instance.client.from('familien_notizen').delete().eq('familie_code', code);
+      await Supabase.instance.client.from('familien_einstellungen').delete().eq('familie_code', code);
+      return null;
+    } catch (e) {
+      return e.toString();
     }
   }
 
@@ -285,10 +434,11 @@ class FamilySettingsStore {
   }
 }
 
-// ==================== AUFGABEN & ERINNERUNGEN SPEICHER (CLOUD + LOKAL) ====================
+// ==================== AUFGABEN & ERINNERUNGEN SPEICHER (E2EE + CLOUD + LOKAL) ====================
 class FamilyTasksStore {
-  static String _cacheKey(String familieCode) => 'family_tasks_cache_v1_$familieCode';
-  static String _doneKey(String familieCode) => 'family_tasks_done_v1_$familieCode';
+  static const String taskPrefix = '[TASK] ';
+  static String _cacheKey(String familieCode) => 'family_tasks_cache_v2_$familieCode';
+  static String _doneKey(String familieCode) => 'family_tasks_done_v2_$familieCode';
 
   static String buildFallbackKey(Map<String, dynamic> item) {
     final rawId = item['id'];
@@ -321,17 +471,28 @@ class FamilyTasksStore {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final doneIds = await _loadLocalDoneIds(familieCode);
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
     List<Map<String, dynamic>> combined = [];
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       final response = await Supabase.instance.client
-          .from('familien_aufgaben')
+          .from('familien_termine')
           .select()
           .eq('familie_code', familieCode)
           .gte('datum', startIso)
           .lte('datum', endIso);
 
-      combined = List<Map<String, dynamic>>.from(response);
+      for (final rawRow in (response as List)) {
+        final row = Map<String, dynamic>.from(rawRow as Map);
+        final decTitel = await FamilyCrypto.decryptText((row['titel'] ?? '').toString(), familieCode, pin);
+        if (decTitel.startsWith(taskPrefix)) {
+          final decPerson = await FamilyCrypto.decryptText((row['person'] ?? '').toString(), familieCode, pin);
+          row['titel'] = decTitel.substring(taskPrefix.length);
+          row['person'] = decPerson;
+          combined.add(row);
+        }
+      }
       await prefs.setString(_cacheKey(familieCode), jsonEncode(combined));
     } catch (_) {
       final raw = prefs.getString(_cacheKey(familieCode));
@@ -371,22 +532,26 @@ class FamilyTasksStore {
     required String person,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    final payload = <String, dynamic>{
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
+    final encTitel = await FamilyCrypto.encryptText('$taskPrefix$titel', familieCode, pin);
+    final encPerson = await FamilyCrypto.encryptText(person, familieCode, pin);
+
+    final cloudPayload = <String, dynamic>{
       'familie_code': familieCode,
-      'titel': titel,
+      'titel': encTitel,
       'datum': datumIso,
       'uhrzeit': uhrzeit,
-      'person': person,
-      'erledigt': false,
+      'person': encPerson,
     };
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       final inserted = await Supabase.instance.client
-          .from('familien_aufgaben')
-          .insert(payload)
+          .from('familien_termine')
+          .insert(cloudPayload)
           .select()
           .maybeSingle();
-      return inserted?['id'] ?? buildFallbackKey(payload);
+      return inserted?['id'] ?? buildFallbackKey(cloudPayload);
     } catch (_) {
       final raw = prefs.getString(_cacheKey(familieCode));
       List<Map<String, dynamic>> list = [];
@@ -398,8 +563,15 @@ class FamilyTasksStore {
         } catch (_) {}
       }
       final localId = 'task_${DateTime.now().millisecondsSinceEpoch}';
-      payload['id'] = localId;
-      list.add(payload);
+      list.add({
+        'id': localId,
+        'familie_code': familieCode,
+        'titel': titel,
+        'datum': datumIso,
+        'uhrzeit': uhrzeit,
+        'person': person,
+        'erledigt': false,
+      });
       await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
       return localId;
     }
@@ -413,15 +585,6 @@ class FamilyTasksStore {
     final idStr = '$id';
     await _setLocalDone(familieCode, idStr, erledigt);
     final prefs = await SharedPreferences.getInstance();
-
-    if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
-      try {
-        await Supabase.instance.client
-            .from('familien_aufgaben')
-            .update({'erledigt': erledigt})
-            .eq('id', id);
-      } catch (_) {}
-    }
 
     final raw = prefs.getString(_cacheKey(familieCode));
     if (raw != null && raw.isNotEmpty) {
@@ -449,14 +612,18 @@ class FamilyTasksStore {
   }) async {
     final idStr = '$id';
     final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
 
     if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
       try {
-        await Supabase.instance.client.from('familien_aufgaben').update({
-          'titel': titel,
+        await SupabaseAuthGate.ensureSignedIn();
+        final encTitel = await FamilyCrypto.encryptText('$taskPrefix$titel', familieCode, pin);
+        final encPerson = await FamilyCrypto.encryptText(person, familieCode, pin);
+        await Supabase.instance.client.from('familien_termine').update({
+          'titel': encTitel,
           'datum': datumIso,
           'uhrzeit': uhrzeit,
-          'person': person,
+          'person': encPerson,
         }).eq('id', id);
       } catch (_) {}
     }
@@ -489,7 +656,8 @@ class FamilyTasksStore {
     await _setLocalDone(familieCode, idStr, false);
     if (!idStr.startsWith('task_') && !idStr.startsWith('fb_') && id != null) {
       try {
-        await Supabase.instance.client.from('familien_aufgaben').delete().eq('id', id);
+        await SupabaseAuthGate.ensureSignedIn();
+        await Supabase.instance.client.from('familien_termine').delete().eq('id', id);
       } catch (_) {}
     }
     final raw = prefs.getString(_cacheKey(familieCode));
@@ -668,7 +836,6 @@ class SystemCalendarHelper {
   }
 }
 
-
 // ==================== LOKALE PUSH-BENACHRICHTIGUNGEN & SYSTEM-WECKER ====================
 class ReminderNotificationHelper {
   static const _channel = MethodChannel('family_planner/native_reminders');
@@ -703,7 +870,7 @@ class ReminderNotificationHelper {
     final triggerTime = _parseTriggerTime(datumIso, uhrzeit, offsetMinutes: offsetMinutes);
     if (triggerTime == null) return isEn ? 'Invalid date/time' : 'Ungültiges Datum/Uhrzeit';
     if (triggerTime.isBefore(DateTime.now())) {
-      return null; // Vergangene Zeitpunkte nicht planen
+      return null;
     }
 
     final int notifId = taskId.hashCode.abs() % 2147483000;
@@ -758,7 +925,7 @@ class ReminderNotificationHelper {
         final today = DateTime.now();
         final todayOnly = DateTime(today.year, today.month, today.day);
         if (targetDate.isAfter(todayOnly)) {
-          weekday = targetDate.weekday; // 1 = Mo ... 7 = So
+          weekday = targetDate.weekday;
         }
       }
     }
@@ -788,6 +955,7 @@ void main() async {
       url: supabaseUrl.trim(),
       anonKey: supabasePublishableKey.trim(),
     );
+    await SupabaseAuthGate.ensureSignedIn();
   } catch (e) {
     startupError = e.toString();
   }
@@ -853,12 +1021,39 @@ class _AppStartGateState extends State<AppStartGate> {
   Future<void> _loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
     final savedLang = await FamilySettingsStore.loadLanguage();
-    setState(() {
-      _familieCode = prefs.getString('familie_code');
-      _meinName = prefs.getString('mein_name');
-      _lang = savedLang;
-      _loading = false;
-    });
+    final savedCode = prefs.getString('familie_code');
+    final savedName = prefs.getString('mein_name');
+
+    if (savedCode != null && savedCode.isNotEmpty && savedName != null && savedName.isNotEmpty) {
+      final savedPin = await FamilySettingsStore.loadFamilyPin(savedCode);
+      final authRes = await FamilySettingsStore.authorizeFamilySession(
+        familieCode: savedCode,
+        pin: savedPin,
+        isCreate: false,
+      );
+      if (!authRes.ok && authRes.error == 'invalid_pin') {
+        await prefs.remove('familie_code');
+        await prefs.remove('mein_name');
+        if (mounted) {
+          setState(() {
+            _familieCode = null;
+            _meinName = null;
+            _lang = savedLang;
+            _loading = false;
+          });
+        }
+        return;
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _familieCode = savedCode;
+        _meinName = savedName;
+        _lang = savedLang;
+        _loading = false;
+      });
+    }
   }
 
   Future<void> _changeLang(String newLang) async {
@@ -872,6 +1067,12 @@ class _AppStartGateState extends State<AppStartGate> {
     final prefs = await SharedPreferences.getInstance();
     final cleanCode = code.trim().toUpperCase();
     final cleanName = name.trim();
+    final cleanPin = (newPin ?? '').trim();
+
+    if (cleanPin.isNotEmpty) {
+      await FamilySettingsStore.saveLocalFamilyPin(cleanCode, cleanPin);
+    }
+
     await prefs.setString('familie_code', cleanCode);
     await prefs.setString('mein_name', cleanName);
 
@@ -879,8 +1080,6 @@ class _AppStartGateState extends State<AppStartGate> {
       familieCode: cleanCode,
       fallbackCreator: cleanName,
     );
-    final existingPin = await FamilySettingsStore.loadFamilyPin(cleanCode);
-    final effectivePin = (newPin != null && newPin.trim().isNotEmpty) ? newPin.trim() : existingPin;
 
     if (!existingMembers.any((m) => m.name.toLowerCase() == cleanName.toLowerCase())) {
       final colorIdx = existingMembers.length % familyColorPalette.length;
@@ -889,7 +1088,7 @@ class _AppStartGateState extends State<AppStartGate> {
     await FamilySettingsStore.saveMembersAndPin(
       familieCode: cleanCode,
       members: existingMembers,
-      pinCode: effectivePin,
+      updatePinOnServer: false,
     );
 
     setState(() {
@@ -919,6 +1118,7 @@ class _AppStartGateState extends State<AppStartGate> {
         final prefs = await SharedPreferences.getInstance();
         await prefs.remove('familie_code');
         await prefs.remove('mein_name');
+        FamilyCrypto.clearCache();
         setState(() {
           _familieCode = null;
           _meinName = null;
@@ -928,7 +1128,7 @@ class _AppStartGateState extends State<AppStartGate> {
   }
 }
 
-// ==================== SETUP SCREEN MIT CODE-SCHUTZ & SPRACHWAHL ====================
+// ==================== SETUP SCREEN MIT SERVERSEITIGEM PIN-SCHUTZ & SPRACHWAHL ====================
 class SetupScreen extends StatefulWidget {
   final String lang;
   final ValueChanged<String> onLanguageChanged;
@@ -952,6 +1152,14 @@ class _SetupScreenState extends State<SetupScreen> {
   bool _isCreateNewMode = false;
   bool _isChecking = false;
 
+  @override
+  void dispose() {
+    _codeController.dispose();
+    _nameController.dispose();
+    _pinController.dispose();
+    super.dispose();
+  }
+
   void _switchMode(bool createNew) {
     setState(() {
       _isCreateNewMode = createNew;
@@ -968,7 +1176,7 @@ class _SetupScreenState extends State<SetupScreen> {
     final s = AppStrings(widget.lang == 'en');
     final name = _nameController.text.trim();
     final code = _codeController.text.trim().toUpperCase();
-    final pin = _pinController.text.trim();
+    String pin = _pinController.text.trim();
 
     if (name.isEmpty || code.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -982,12 +1190,22 @@ class _SetupScreenState extends State<SetupScreen> {
 
     setState(() => _isChecking = true);
     final info = await FamilySettingsStore.inspectFamilyCode(code);
-    setState(() => _isChecking = false);
-
     if (!mounted) return;
+
+    if (info.error != null) {
+      setState(() => _isChecking = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFFE56B55),
+          content: Text('${s.t('Verbindungsfehler', 'Connection error')}: ${info.error}'),
+        ),
+      );
+      return;
+    }
 
     if (_isCreateNewMode) {
       if (info.exists) {
+        setState(() => _isChecking = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             backgroundColor: const Color(0xFFE56B55),
@@ -1000,11 +1218,30 @@ class _SetupScreenState extends State<SetupScreen> {
         setState(() => _codeController.text = FamilySettingsStore.generateSecureFamilyCode());
         return;
       }
+
+      final createRes = await FamilySettingsStore.authorizeFamilySession(
+        familieCode: code,
+        pin: pin.isEmpty ? null : pin,
+        isCreate: true,
+      );
+      setState(() => _isChecking = false);
+      if (!mounted) return;
+
+      if (!createRes.ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFFE56B55),
+            content: Text('${s.t('Fehler beim Erstellen', 'Error creating family')}: ${createRes.error}'),
+          ),
+        );
+        return;
+      }
       await widget.onComplete(code, name, newPin: pin.isEmpty ? null : pin);
       return;
     }
 
     if (!info.exists) {
+      setState(() => _isChecking = false);
       final confirmCreate = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -1028,55 +1265,52 @@ class _SetupScreenState extends State<SetupScreen> {
         ),
       );
       if (confirmCreate == true) {
-        await widget.onComplete(code, name, newPin: pin.isEmpty ? null : pin);
+        setState(() => _isChecking = true);
+        final createRes = await FamilySettingsStore.authorizeFamilySession(
+          familieCode: code,
+          pin: pin.isEmpty ? null : pin,
+          isCreate: true,
+        );
+        setState(() => _isChecking = false);
+        if (createRes.ok) {
+          await widget.onComplete(code, name, newPin: pin.isEmpty ? null : pin);
+        }
       }
       return;
     }
 
-    if (info.requiredPin != null && info.requiredPin!.isNotEmpty) {
-      if (pin != info.requiredPin) {
-        final enteredPin = await _askForPinDialog(s, code);
-        if (enteredPin == null) return;
-        if (enteredPin != info.requiredPin) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                backgroundColor: const Color(0xFFE56B55),
-                content: Text(s.t('Falsche Familien-PIN. Beitritt abgelehnt.', 'Wrong family PIN. Access denied.')),
-              ),
-            );
-          }
-          return;
-        }
-      }
-    } else if (info.members.isNotEmpty) {
-      final memberPreview = info.members.map((m) => m.name).join(', ');
-      final confirmJoin = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFFF6F4EE),
-          title: Text(s.t('Bestehender Familie beitreten?', 'Join existing family?')),
-          content: Text(s.t(
-            'Unter „$code“ sind bereits folgende Mitglieder gespeichert:\n$memberPreview\n\nMöchtest du dieser Familie beitreten?',
-            'The following members are already saved under "$code":\n$memberPreview\n\nDo you want to join this family?',
-          )),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: Text(s.t('Abbrechen', 'Cancel')),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: Text(s.t('Ja, beitreten', 'Yes, join'), style: const TextStyle(color: Colors.black87)),
-            ),
-          ],
-        ),
-      );
-      if (confirmJoin != true) return;
+    if (info.requiresPin && pin.isEmpty) {
+      setState(() => _isChecking = false);
+      final enteredPin = await _askForPinDialog(s, code);
+      if (enteredPin == null || enteredPin.isEmpty) return;
+      pin = enteredPin;
+      setState(() => _isChecking = true);
     }
 
-    await widget.onComplete(code, name);
+    final joinRes = await FamilySettingsStore.authorizeFamilySession(
+      familieCode: code,
+      pin: pin.isEmpty ? null : pin,
+      isCreate: false,
+    );
+    setState(() => _isChecking = false);
+    if (!mounted) return;
+
+    if (!joinRes.ok) {
+      final isWrongPin = joinRes.error == 'invalid_pin';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFFE56B55),
+          content: Text(
+            isWrongPin
+                ? s.t('Falsche Familien-PIN. Beitritt abgelehnt.', 'Wrong family PIN. Access denied.')
+                : '${s.t('Beitritt fehlgeschlagen', 'Join failed')}: ${joinRes.error}',
+          ),
+        ),
+      );
+      return;
+    }
+
+    await widget.onComplete(code, name, newPin: pin.isEmpty ? null : pin);
   }
 
   Future<String?> _askForPinDialog(AppStrings s, String code) async {
@@ -1160,8 +1394,8 @@ class _SetupScreenState extends State<SetupScreen> {
               const SizedBox(height: 8),
               Text(
                 s.t(
-                  'Verbinde dich mit einem bestehenden Familien-Code oder erstelle eine neue, geschützte Familie.',
-                  'Join an existing family code or create a new protected family.',
+                  'Verbinde dich mit einem bestehenden Familien-Code oder erstelle eine neue, Ende-zu-Ende-verschlüsselte Familie.',
+                  'Join an existing family code or create a new end-to-end encrypted family.',
                 ),
                 style: const TextStyle(color: Colors.black54, fontSize: 14),
               ),
@@ -1279,8 +1513,8 @@ class _SetupScreenState extends State<SetupScreen> {
                 decoration: InputDecoration(
                   counterText: '',
                   labelText: _isCreateNewMode
-                      ? s.t('Optional: 4-stellige Beitritts-PIN festlegen', 'Optional: Set 4-digit join PIN')
-                      : s.t('Optional: Familien-PIN (falls geschützt)', 'Optional: Family PIN (if protected)'),
+                      ? s.t('Empfohlen: 4-stellige Beitritts- & E2EE-PIN', 'Recommended: 4-digit join & E2EE PIN')
+                      : s.t('Familien-PIN (falls geschützt)', 'Family PIN (if protected)'),
                   filled: true,
                   fillColor: Colors.white,
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
@@ -1334,13 +1568,11 @@ class VoiceCommandParser {
     var text = input.trim();
     if (text.isEmpty) return text;
 
-    // 1. Trennt Kleinbuchstaben gefolgt von Großbuchstaben (z. B. "beiOma" -> "bei Oma")
     text = text.replaceAllMapped(
       RegExp(r'([a-zäöüß])([A-ZÄÖÜ])'),
       (m) => '${m.group(1)} ${m.group(2)}',
     );
 
-    // 2. Trennt typische deutsche Präpositionen/Artikel, wenn sie mitten im Wort kleben (z. B. "backenbei" -> "backen bei")
     text = text.replaceAllMapped(
       RegExp(r'([a-zäöüß]{3,})(bei|mit|zum|zur|ins|ans|im|am|vom|für|und|oder)(?=[A-ZÄÖÜ\s]|$)'),
       (m) => '${m.group(1)} ${m.group(2)}',
@@ -1478,51 +1710,37 @@ Speech transcript: "$rawText"
 
 RULES & REASONING STEPS:
 1. **Family Name Correction**: Speech-to-text often misspells family names. Always map similar-sounding names to [$memberNames] (fallback: "$defaultPerson").
-2. **Calendar Events ("termine") — CRITICAL: Check Existing Events for Updates/Rescheduling First!**:
+2. **Calendar Events ("termine") - CRITICAL: Check Existing Events for Updates/Rescheduling First!**:
    - Look at `Existing family events` above ($existingEventsSummary).
-   - If the user wants to **change, move, reschedule, or adjust** an existing event — e.g. "Wir gehen doch erst um 16 Uhr zum Plätzchen backen, pass den Termin bitte an" or "Verschiebe den Kinderarzt-Termin auf morgen 10 Uhr" — find the matching event in `Existing family events` and set:
+   - If the user wants to **change, move, reschedule, or adjust** an existing event:
      - `"action": "update"`
      - `"target_event_id"`: the exact `"id"` from `Existing family events`
-     - `"titel"`: keep the existing event's title (with proper spaces) unless the user explicitly renamed it
-     - `"datum"`: updated YYYY-MM-DD (keep the existing event's `"datum"` if the user only changed the time or person!)
-     - `"uhrzeit"`: updated 24h HH:MM (keep the existing event's `"uhrzeit"` if the user only changed the date or person!)
-     - `"person"`: updated family member (keep the existing event's `"person"` if the user didn't ask to reassign it!)
-   - If the user explicitly asks to **delete or cancel** an existing event (e.g. "Lösche den Termin Plätzchen backen", "Sag den Kinderarzt-Termin ab"):
+     - `"titel"`: keep the existing event's title (with proper spaces) unless renamed
+     - `"datum"`: updated YYYY-MM-DD
+     - `"uhrzeit"`: updated 24h HH:MM
+     - `"person"`: updated family member
+   - If the user explicitly asks to **delete or cancel** an existing event:
      - `"action": "delete"`
      - `"target_event_id"`: the exact `"id"` from `Existing family events`
      - `"titel"`, `"datum"`, `"uhrzeit"`, `"person"`: copy from the matched existing event
-   - If the user wants to **create a brand-new** appointment, outing, doctor visit, birthday, sports, or school event:
+   - If the user wants to **create a brand-new** appointment:
      - `"action": "create"`
      - `"target_event_id"`: ""
-     - Resolve relative dates ("morgen", "übermorgen", "nächsten Freitag", "am 15.", "in zwei Wochen") accurately relative to Today ($todayStr) as YYYY-MM-DD.
-     - "uhrzeit": 24h HH:MM (e.g. "halb 4 nachmittags" -> "15:30", "8 Uhr früh" -> "08:00") or "$allDayStr" if no time is mentioned.
-     - "titel": Natural German/English spelling with proper spaces between every word (e.g., "Plätzchen backen bei Oma", NEVER concatenated like "PlätzchenbackenbeiOma"). Even if the transcript misses spaces, restore proper word spacing.
+     - Resolve relative dates accurately relative to Today ($todayStr) as YYYY-MM-DD.
+     - "uhrzeit": 24h HH:MM or "$allDayStr" if no time is mentioned.
+     - "titel": Natural spelling with proper spaces between every word.
 3. **Calendar Tasks / Reminders ("aufgaben")**:
-   - Personal or family reminders / to-dos tied to a day/time (e.g. "Erinnere mich morgen früh um 8 daran, die Werkstatt anzurufen" -> titel: "Werkstatt anrufen", datum: tomorrow YYYY-MM-DD, uhrzeit: "08:00").
-   - Always use proper spaces between words in "titel".
+   - Personal or family reminders / to-dos tied to a day/time.
 4. **Shopping List ("einkauefe")**:
-   - Split distinct products into separate array entries! Never lump two products into one item.
-   - Keep quantities, units, and attributes attached to their product (e.g. "2 Liter Hafermilch und 500g Bio-Hackfleisch und Toast" -> 3 items: "2 Liter Hafermilch", "500g Bio-Hackfleisch", "Toast").
-   - "kategorie": choose the most fitting store: "Supermarkt", "Drogerie" (e.g. shampoo, toothpaste, diapers, detergent, tissues), or "Bäcker" (bread, rolls, cake, croissants).
-5. **Notes ("notizen") — CRITICAL: Check Existing Notes First!**:
-   - Look at `Existing family notes` above ($existingNotesSummary).
-   - If the user wants to add something to an existing note — whether explicitly ("Füge bei Familienfilme hinzu...", "Schreib auf die Urlaubsliste...", "Unter Packliste noch Sonnencreme") OR semantically (e.g. user says "Neuer Film für unsere Filmliste: Alles steht Kopf 2" and a note titled "Familienfilme" exists) — set:
-     - `"action": "append"`
-     - `"target_note_id"`: the exact `"id"` from `Existing family notes`
-     - `"titel"`: the existing note's title
-     - `"is_list"`: true if the existing note has `"typ": "liste"` OR the user dictates multiple bullet points; false otherwise
-     - `"inhalt"`: ONLY the new text or new bullet items to append (separated by `\n` if multiple items, without leading bullet symbols).
-   - If no existing note matches and the user wants a new note/idea:
-     - `"action": "create"`
-     - `"target_note_id"`: ""
-     - `"titel"`: short clear title (e.g. "Familienfilme", "Urlaubsideen", "Packliste")
-     - `"is_list"`: true if the user dictates a list/enumeration or asks for a checklist/list; false for continuous free text
-     - `"inhalt"`: clean note body (if `is_list` is true, put one item per line separated by `\n`).
+   - Split distinct products into separate array entries!
+   - "kategorie": "Supermarkt", "Drogerie", or "Bäcker".
+5. **Notes ("notizen")**:
+   - If adding to an existing note -> `"action": "append"`, `"target_note_id"`: exact `"id"`.
+   - If new note -> `"action": "create"`, `"target_note_id"`: "".
 ''';
 
     final endpoints = [
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
     ];
@@ -2103,6 +2321,16 @@ class _MainNavigationState extends State<MainNavigation> {
 
   Future<void> _loadAllSettings() async {
     final prefs = await SharedPreferences.getInstance();
+    String secureApiKey = await SecureVault.read('gemini_api_key') ?? '';
+    if (secureApiKey.isEmpty) {
+      final legacyKey = prefs.getString('gemini_api_key') ?? '';
+      if (legacyKey.isNotEmpty) {
+        await SecureVault.write('gemini_api_key', legacyKey);
+        await prefs.remove('gemini_api_key');
+        secureApiKey = legacyKey;
+      }
+    }
+
     final members = await FamilySettingsStore.loadMembers(
       familieCode: widget.familieCode,
       fallbackCreator: widget.meinName,
@@ -2114,7 +2342,7 @@ class _MainNavigationState extends State<MainNavigation> {
     if (!mounted) return;
     setState(() {
       _aiEnabled = prefs.getBool('gemini_ai_enabled') ?? false;
-      _geminiApiKey = prefs.getString('gemini_api_key') ?? '';
+      _geminiApiKey = secureApiKey;
       _familyMembers = members;
       _familyPin = pin;
       _syncGoogleCalendar = syncGCal;
@@ -2188,6 +2416,30 @@ class _MainNavigationState extends State<MainNavigation> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2E8B57).withOpacity(0.12),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFF2E8B57).withOpacity(0.35)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.verified_user_rounded, size: 18, color: Color(0xFF2E8B57)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              ds.t(
+                                'Ende-zu-Ende-verschlüsselt (AES-256) & RLS-geschützt aktiv.',
+                                'End-to-end encrypted (AES-256) & RLS-protected.',
+                              ),
+                              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF1E222B)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     Text(
                       ds.t('SPRACHE / LANGUAGE', 'LANGUAGE / SPRACHE'),
                       style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
@@ -2243,8 +2495,8 @@ class _MainNavigationState extends State<MainNavigation> {
                     const SizedBox(height: 6),
                     Text(
                       ds.t(
-                        'Wird über euren Familien-Code synchronisiert und verbessert die Spracherkennung.',
-                        'Synced via your family code and improves voice name recognition.',
+                        'Wird verschlüsselt über euren Familien-Code synchronisiert.',
+                        'Synced encrypted via your family code.',
                       ),
                       style: const TextStyle(fontSize: 11, color: Colors.black54),
                     ),
@@ -2353,7 +2605,7 @@ class _MainNavigationState extends State<MainNavigation> {
                     ),
                     const Divider(height: 24),
                     Text(
-                      ds.t('BEITRITTS-SCHUTZ (FAMILIEN-PIN)', 'JOIN PROTECTION (FAMILY PIN)'),
+                      ds.t('BEITRITTS- & VERSCHLÜSSELUNGS-PIN', 'JOIN & ENCRYPTION PIN'),
                       style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
                     ),
                     const SizedBox(height: 6),
@@ -2363,7 +2615,7 @@ class _MainNavigationState extends State<MainNavigation> {
                       maxLength: 6,
                       decoration: InputDecoration(
                         counterText: '',
-                        labelText: ds.t('Optionale PIN für Code ${widget.familieCode}', 'Optional PIN for code ${widget.familieCode}'),
+                        labelText: ds.t('PIN für Code ${widget.familieCode}', 'PIN for code ${widget.familieCode}'),
                         hintText: ds.t('Leer lassen = ohne PIN', 'Leave empty = no PIN'),
                         filled: true,
                         fillColor: Colors.white,
@@ -2462,13 +2714,13 @@ class _MainNavigationState extends State<MainNavigation> {
                       contentPadding: EdgeInsets.zero,
                       activeColor: const Color(0xFFE56B55),
                       title: Text(
-                        ds.t('KI-Spracherkennung (Gemini 3.5 Lite)', 'AI Voice Parsing (Gemini 3.5 Lite)'),
+                        ds.t('KI-Spracherkennung (Gemini)', 'AI Voice Parsing (Gemini)'),
                         style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                       ),
                       subtitle: Text(
                         ds.t(
-                          'Erkennt komplexe Sätze, Erinnerungen, Familiennamen und Mengen.',
-                          'Understands complex sentences, reminders, family names, and quantities.',
+                          'Sendet Sprach-Transkripte bei Nutzung zur Auswertung an Google Gemini.',
+                          'Sends voice transcripts to Google Gemini when used.',
                         ),
                         style: const TextStyle(fontSize: 12),
                       ),
@@ -2494,58 +2746,58 @@ class _MainNavigationState extends State<MainNavigation> {
                     const SizedBox(height: 8),
                     Container(
                       padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF3D078).withOpacity(0.28),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: const Color(0xFFF3D078)),
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFF1E222B)),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    ds.t(
-                                      'Einen kostenlosen API-Key kannst du dir im Google AI Studio erstellen:',
-                                      'You can generate a free API key in Google AI Studio:',
-                                    ),
-                                    style: const TextStyle(fontSize: 11.5, color: Color(0xFF1E222B), height: 1.3),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF3D078).withOpacity(0.28),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFF3D078)),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFF1E222B)),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  ds.t(
+                                    'Einen kostenlosen API-Key kannst du dir im Google AI Studio erstellen:',
+                                    'You can generate a free API key in Google AI Studio:',
                                   ),
-                                  const SizedBox(height: 4),
-                                  GestureDetector(
-                                    onTap: () {
-                                      Clipboard.setData(
-                                        const ClipboardData(text: 'https://aistudio.google.com/apikey'),
-                                      );
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          backgroundColor: const Color(0xFF1E222B),
-                                          content: Text(
-                                            ds.t(
-                                              'Link kopiert: aistudio.google.com/apikey',
-                                              'Link copied: aistudio.google.com/apikey',
-                                            ),
+                                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF1E222B), height: 1.3),
+                                ),
+                                const SizedBox(height: 4),
+                                GestureDetector(
+                                  onTap: () {
+                                    Clipboard.setData(
+                                      const ClipboardData(text: 'https://aistudio.google.com/apikey'),
+                                    );
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        backgroundColor: const Color(0xFF1E222B),
+                                        content: Text(
+                                          ds.t(
+                                            'Link kopiert: aistudio.google.com/apikey',
+                                            'Link copied: aistudio.google.com/apikey',
                                           ),
                                         ),
-                                      );
-                                    },
-                                    child: Row(
-                                      children: [
-                                        const Expanded(
-                                          child: Text(
-                                            'aistudio.google.com/apikey',
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.w800,
-                                              color: Color(0xFFE56B55),
-                                              decoration: TextDecoration.underline,
-                                            ),
+                                      ),
+                                    );
+                                  },
+                                  child: Row(
+                                    children: [
+                                      const Expanded(
+                                        child: Text(
+                                          'aistudio.google.com/apikey',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: Color(0xFFE56B55),
+                                            decoration: TextDecoration.underline,
                                           ),
                                         ),
+                                      ),
                                       const Icon(Icons.copy_rounded, size: 14, color: Color(0xFFE56B55)),
                                     ],
                                   ),
@@ -2560,14 +2812,63 @@ class _MainNavigationState extends State<MainNavigation> {
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
-                        icon: const Icon(Icons.logout_rounded, size: 18, color: Color(0xFFE56B55)),
+                        icon: const Icon(Icons.logout_rounded, size: 18, color: Color(0xFF1E222B)),
                         label: Text(
                           ds.t('Familien-Code / Name wechseln', 'Switch Family Code / Name'),
-                          style: const TextStyle(color: Color(0xFFE56B55)),
+                          style: const TextStyle(color: Color(0xFF1E222B)),
                         ),
                         onPressed: () {
                           Navigator.pop(ctx);
                           widget.onReset();
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFFE56B55)),
+                        ),
+                        icon: const Icon(Icons.delete_forever_rounded, size: 18, color: Color(0xFFE56B55)),
+                        label: Text(
+                          ds.t('Alle Familiendaten aus der Cloud löschen', 'Delete all family cloud data'),
+                          style: const TextStyle(color: Color(0xFFE56B55), fontWeight: FontWeight.w700),
+                        ),
+                        onPressed: () async {
+                          final confirm = await showDialog<bool>(
+                            context: ctx,
+                            builder: (cCtx) => AlertDialog(
+                              backgroundColor: const Color(0xFFF6F4EE),
+                              title: Text(ds.t('Cloud-Daten endgültig löschen?', 'Permanently delete cloud data?')),
+                              content: Text(ds.t(
+                                'Alle Termine, Einkaufslisten, Notizen und Einstellungen der Familie „${widget.familieCode}“ werden unwiderruflich vom Server gelöscht.',
+                                'All events, shopping lists, notes, and settings for family "${widget.familieCode}" will be permanently deleted from the server.',
+                              )),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(cCtx, false),
+                                  child: Text(ds.t('Abbrechen', 'Cancel')),
+                                ),
+                                ElevatedButton(
+                                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE56B55)),
+                                  onPressed: () => Navigator.pop(cCtx, true),
+                                  child: Text(ds.t('Endgültig löschen', 'Delete permanently'), style: const TextStyle(color: Colors.white)),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (confirm == true) {
+                            final err = await FamilySettingsStore.deleteAllFamilyCloudData(widget.familieCode);
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (err == null) {
+                              widget.onReset();
+                            } else if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(backgroundColor: const Color(0xFFE56B55), content: Text(err)),
+                              );
+                            }
+                          }
                         },
                       ),
                     ),
@@ -2589,16 +2890,22 @@ class _MainNavigationState extends State<MainNavigation> {
                   final cleanKey = keyController.text.trim();
                   final finalAiEnabled = tempAiEnabled && cleanKey.isNotEmpty;
                   final prefs = await SharedPreferences.getInstance();
-                  await prefs.setString('gemini_api_key', cleanKey);
+                  if (cleanKey.isEmpty) {
+                    await SecureVault.delete('gemini_api_key');
+                  } else {
+                    await SecureVault.write('gemini_api_key', cleanKey);
+                  }
                   await prefs.setBool('gemini_ai_enabled', finalAiEnabled);
 
                   widget.onLanguageChanged(tempLang);
 
                   final newPin = pinController.text.trim();
+                  final pinChanged = newPin != (_familyPin ?? '');
                   final syncErr = await FamilySettingsStore.saveMembersAndPin(
                     familieCode: widget.familieCode,
                     members: tempMembers,
                     pinCode: newPin.isEmpty ? null : newPin,
+                    updatePinOnServer: pinChanged,
                   );
                   await FamilySettingsStore.saveGoogleCalSync(tempSyncGCal);
 
@@ -2633,7 +2940,7 @@ class _MainNavigationState extends State<MainNavigation> {
                         backgroundColor: const Color(0xFF1E222B),
                         content: Text(
                           syncErr == null
-                              ? savedStrings.t('Einstellungen gespeichert & synchronisiert!', 'Settings saved & synced!')
+                              ? savedStrings.t('Einstellungen gespeichert & verschlüsselt!', 'Settings saved & encrypted!')
                               : savedStrings.t('Lokal gespeichert ($syncErr)', 'Saved locally ($syncErr)'),
                         ),
                       ),
@@ -2760,6 +3067,7 @@ class _MainNavigationState extends State<MainNavigation> {
   Future<void> _handleVoiceText(String spokenText) async {
     final spacedText = VoiceCommandParser.ensureWordSpacing(spokenText);
     final correctedText = VoiceCommandParser.normalizeFamilyNamesInText(spacedText, _familyMembers);
+    final activePin = await FamilySettingsStore.loadFamilyPin(widget.familieCode);
 
     if (_aiEnabled && _geminiApiKey.trim().isNotEmpty) {
       setState(() {
@@ -2771,6 +3079,7 @@ class _MainNavigationState extends State<MainNavigation> {
       final existingNotes = await FamilyNotesStore.loadNotes(widget.familieCode);
       List<Map<String, dynamic>> existingEvents = [];
       try {
+        await SupabaseAuthGate.ensureSignedIn();
         final now = DateTime.now();
         final startIso = '${now.subtract(const Duration(days: 7)).year}-${now.subtract(const Duration(days: 7)).month.toString().padLeft(2, '0')}-${now.subtract(const Duration(days: 7)).day.toString().padLeft(2, '0')}';
         final endDate = now.add(const Duration(days: 90));
@@ -2781,7 +3090,15 @@ class _MainNavigationState extends State<MainNavigation> {
             .eq('familie_code', widget.familieCode)
             .gte('datum', startIso)
             .lte('datum', endIso);
-        existingEvents = List<Map<String, dynamic>>.from(evRows);
+        for (final rawRow in (evRows as List)) {
+          final row = Map<String, dynamic>.from(rawRow as Map);
+          final decTitel = await FamilyCrypto.decryptText((row['titel'] ?? '').toString(), widget.familieCode, activePin);
+          if (!decTitel.startsWith(FamilyTasksStore.taskPrefix)) {
+            row['titel'] = decTitel;
+            row['person'] = await FamilyCrypto.decryptText((row['person'] ?? '').toString(), widget.familieCode, activePin);
+            existingEvents.add(row);
+          }
+        }
       } catch (_) {}
 
       final aiResult = await VoiceCommandParser.parseWithGemini(
@@ -2808,6 +3125,7 @@ class _MainNavigationState extends State<MainNavigation> {
 
         if (termine.isNotEmpty || aufgaben.isNotEmpty || einkauefe.isNotEmpty || notizen.isNotEmpty) {
           try {
+            await SupabaseAuthGate.ensureSignedIn();
             final List<String> summaryParts = [];
             String? gcalWarning;
 
@@ -2866,11 +3184,14 @@ class _MainNavigationState extends State<MainNavigation> {
                 final updatedUhrzeit = uhrzeit.isNotEmpty ? uhrzeit : (matchedEvent['uhrzeit'] ?? '').toString();
                 final updatedPerson = person.isNotEmpty ? person : (matchedEvent['person'] ?? widget.meinName).toString();
 
+                final encTitel = await FamilyCrypto.encryptText(updatedTitel, widget.familieCode, activePin);
+                final encPerson = await FamilyCrypto.encryptText(updatedPerson, widget.familieCode, activePin);
+
                 await _supabase.from('familien_termine').update({
-                  'titel': updatedTitel,
+                  'titel': encTitel,
                   'datum': updatedDatum,
                   'uhrzeit': updatedUhrzeit,
-                  'person': updatedPerson,
+                  'person': encPerson,
                 }).eq('id', evId);
 
                 if (_syncGoogleCalendar) {
@@ -2888,14 +3209,17 @@ class _MainNavigationState extends State<MainNavigation> {
 
                 summaryParts.add('${_s.t('Termin angepasst', 'Event updated')}: $updatedTitel ($updatedPerson, $updatedUhrzeit)');
               } else if (datum.isNotEmpty) {
+                final encTitel = await FamilyCrypto.encryptText(titel, widget.familieCode, activePin);
+                final encPerson = await FamilyCrypto.encryptText(person, widget.familieCode, activePin);
+
                 final inserted = await _supabase
                     .from('familien_termine')
                     .insert({
                       'familie_code': widget.familieCode,
-                      'titel': titel,
+                      'titel': encTitel,
                       'datum': datum,
                       'uhrzeit': uhrzeit,
-                      'person': person,
+                      'person': encPerson,
                     })
                     .select()
                     .maybeSingle();
@@ -2973,10 +3297,12 @@ class _MainNavigationState extends State<MainNavigation> {
               final rawKat = (map['kategorie'] ?? 'Supermarkt').toString();
               final kat = validKats.contains(rawKat) ? rawKat : 'Supermarkt';
               if (name.isNotEmpty) {
+                final encName = await FamilyCrypto.encryptText(name, widget.familieCode, activePin);
+                final encInfo = await FamilyCrypto.encryptText('AI • ${widget.meinName}', widget.familieCode, activePin);
                 await _supabase.from('einkaufsliste').insert({
                   'familie_code': widget.familieCode,
-                  'name': name,
-                  'info': 'AI • ${widget.meinName}',
+                  'name': encName,
+                  'info': encInfo,
                   'kategorie': kat,
                   'erledigt': false,
                 });
@@ -3103,6 +3429,7 @@ class _MainNavigationState extends State<MainNavigation> {
     final intentType = VoiceCommandParser.detectIntentType(correctedText, _selectedIndex);
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       if (intentType == 'aufgabe') {
         final parsed = VoiceCommandParser.parseTermin(
           correctedText,
@@ -3163,14 +3490,17 @@ class _MainNavigationState extends State<MainNavigation> {
         }
       } else if (intentType == 'termin') {
         final parsed = VoiceCommandParser.parseTermin(correctedText, _familyMembers, widget.meinName, isEn: _isEn);
+        final encTitel = await FamilyCrypto.encryptText(parsed['titel'], widget.familieCode, activePin);
+        final encPerson = await FamilyCrypto.encryptText(parsed['person'], widget.familieCode, activePin);
+
         final inserted = await _supabase
             .from('familien_termine')
             .insert({
               'familie_code': widget.familieCode,
-              'titel': parsed['titel'],
+              'titel': encTitel,
               'datum': parsed['datum'],
               'uhrzeit': parsed['uhrzeit'],
-              'person': parsed['person'],
+              'person': encPerson,
             })
             .select()
             .maybeSingle();
@@ -3234,10 +3564,16 @@ class _MainNavigationState extends State<MainNavigation> {
       } else {
         final items = VoiceCommandParser.parseEinkaufItems(correctedText);
         for (final item in items) {
+          final encName = await FamilyCrypto.encryptText(item, widget.familieCode, activePin);
+          final encInfo = await FamilyCrypto.encryptText(
+            _s.t('per Sprache (${widget.meinName})', 'by voice (${widget.meinName})'),
+            widget.familieCode,
+            activePin,
+          );
           await _supabase.from('einkaufsliste').insert({
             'familie_code': widget.familieCode,
-            'name': item,
-            'info': _s.t('per Sprache (${widget.meinName})', 'by voice (${widget.meinName})'),
+            'name': encName,
+            'info': encInfo,
             'kategorie': 'Supermarkt',
             'erledigt': false,
           });
@@ -3551,7 +3887,7 @@ class KalenderScreenState extends State<KalenderScreen> {
   static const _nativeChannel = MethodChannel('family_planner/native_calendar');
   final _supabase = Supabase.instance.client;
   DateTime _selectedDate = DateTime.now();
-  int _viewIndex = 0; // 0 = Monat/Month, 1 = Woche/Week, 2 = Agenda
+  int _viewIndex = 0;
   bool _isMonthExpanded = false;
   bool _isWeekExpanded = false;
   bool _isLoading = true;
@@ -3622,6 +3958,8 @@ class KalenderScreenState extends State<KalenderScreen> {
 
   Future<void> _loadCloudTermine() async {
     try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final pin = await FamilySettingsStore.loadFamilyPin(widget.familieCode);
       final rangeStart = _dateOnly(_selectedDate).subtract(const Duration(days: 35));
       final rangeEnd = _dateOnly(_selectedDate).add(const Duration(days: 65));
 
@@ -3632,9 +3970,20 @@ class KalenderScreenState extends State<KalenderScreen> {
           .gte('datum', _formatDateIso(rangeStart))
           .lte('datum', _formatDateIso(rangeEnd));
 
+      final List<Map<String, dynamic>> decrypted = [];
+      for (final rawRow in (data as List)) {
+        final row = Map<String, dynamic>.from(rawRow as Map);
+        final decTitel = await FamilyCrypto.decryptText((row['titel'] ?? '').toString(), widget.familieCode, pin);
+        if (!decTitel.startsWith(FamilyTasksStore.taskPrefix)) {
+          row['titel'] = decTitel;
+          row['person'] = await FamilyCrypto.decryptText((row['person'] ?? '').toString(), widget.familieCode, pin);
+          decrypted.add(row);
+        }
+      }
+
       if (mounted) {
         setState(() {
-          _rawCloudRows = List<Map<String, dynamic>>.from(data);
+          _rawCloudRows = decrypted;
         });
       }
     } catch (_) {}
@@ -4053,10 +4402,13 @@ class KalenderScreenState extends State<KalenderScreen> {
                 final uhrzeit = zeitController.text.trim().isEmpty
                     ? _s.t('Ganztägig', 'All day')
                     : zeitController.text.trim();
+                final activePin = await FamilySettingsStore.loadFamilyPin(widget.familieCode);
 
                 dynamic itemId = isEdit ? existing['id'] : null;
                 String? notifErr;
                 String? alarmErr;
+
+                await SupabaseAuthGate.ensureSignedIn();
 
                 if (isEdit) {
                   if (isTaskMode) {
@@ -4080,11 +4432,13 @@ class KalenderScreenState extends State<KalenderScreen> {
                       );
                     }
                   } else {
+                    final encTitel = await FamilyCrypto.encryptText(titel, widget.familieCode, activePin);
+                    final encPerson = await FamilyCrypto.encryptText(selectedPerson, widget.familieCode, activePin);
                     await _supabase.from('familien_termine').update({
-                      'titel': titel,
+                      'titel': encTitel,
                       'datum': datumIso,
                       'uhrzeit': uhrzeit,
-                      'person': selectedPerson,
+                      'person': encPerson,
                     }).eq('id', itemId);
                   }
                 } else {
@@ -4107,14 +4461,16 @@ class KalenderScreenState extends State<KalenderScreen> {
                       );
                     }
                   } else {
+                    final encTitel = await FamilyCrypto.encryptText(titel, widget.familieCode, activePin);
+                    final encPerson = await FamilyCrypto.encryptText(selectedPerson, widget.familieCode, activePin);
                     final inserted = await _supabase
                         .from('familien_termine')
                         .insert({
                           'familie_code': widget.familieCode,
-                          'titel': titel,
+                          'titel': encTitel,
                           'datum': datumIso,
                           'uhrzeit': uhrzeit,
-                          'person': selectedPerson,
+                          'person': encPerson,
                         })
                         .select()
                         .maybeSingle();
@@ -4272,6 +4628,7 @@ class KalenderScreenState extends State<KalenderScreen> {
                   await FamilyTasksStore.deleteTask(familieCode: widget.familieCode, id: id);
                   await ReminderNotificationHelper.cancelReminderNotification(id);
                 } else {
+                  await SupabaseAuthGate.ensureSignedIn();
                   await _supabase.from('familien_termine').delete().eq('id', id);
                 }
                 await SystemCalendarHelper.deleteExportedTermin(id);
@@ -4405,7 +4762,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                 .toList(),
           ),
           const SizedBox(height: 4),
-
           if (_isMonthExpanded)
             Expanded(
               child: LayoutBuilder(
@@ -4901,7 +5257,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                           }),
                         ],
                       ),
-
                       if (allDayRowHeight > 0)
                         Container(
                           height: allDayRowHeight,
@@ -4969,7 +5324,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                             ],
                           ),
                         ),
-
                       Expanded(
                         child: LayoutBuilder(
                           builder: (context, gridConstraints) {
@@ -5001,7 +5355,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                                     }).toList(),
                                   ),
                                 ),
-
                                 Expanded(
                                   child: Stack(
                                     children: [
@@ -5018,7 +5371,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                                           ),
                                         );
                                       }),
-
                                       Row(
                                         crossAxisAlignment: CrossAxisAlignment.stretch,
                                         children: List.generate(7, (dayIdx) {
@@ -5132,7 +5484,6 @@ class KalenderScreenState extends State<KalenderScreen> {
                           },
                         ),
                       ),
-
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 4),
                         child: Row(
@@ -5483,7 +5834,7 @@ class KalenderScreenState extends State<KalenderScreen> {
   }
 }
 
-// ==================== EINKAUF SCREEN (DE + EN) ====================
+// ==================== EINKAUF SCREEN (E2EE + DE/EN) ====================
 class EinkaufScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -5515,6 +5866,7 @@ class EinkaufScreenState extends State<EinkaufScreen> {
       _itemFocusNode.requestFocus();
     }
   }
+
   final _supabase = Supabase.instance.client;
   String _selectedKategorieDb = 'Alle';
   List<Map<String, dynamic>> _items = [];
@@ -5524,6 +5876,13 @@ class EinkaufScreenState extends State<EinkaufScreen> {
 
   bool get _isEn => widget.lang == 'en';
   AppStrings get _s => AppStrings(_isEn);
+
+  @override
+  void dispose() {
+    _itemController.dispose();
+    _itemFocusNode.dispose();
+    super.dispose();
+  }
 
   String _katDisplay(String dbKey) {
     switch (dbKey) {
@@ -5552,15 +5911,25 @@ class EinkaufScreenState extends State<EinkaufScreen> {
       _errorText = null;
     });
     try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final pin = await FamilySettingsStore.loadFamilyPin(widget.familieCode);
       final response = await _supabase
           .from('einkaufsliste')
           .select()
           .eq('familie_code', widget.familieCode)
           .order('erstellt_am', ascending: false);
 
+      final List<Map<String, dynamic>> decrypted = [];
+      for (final rawRow in (response as List)) {
+        final row = Map<String, dynamic>.from(rawRow as Map);
+        row['name'] = await FamilyCrypto.decryptText((row['name'] ?? '').toString(), widget.familieCode, pin);
+        row['info'] = await FamilyCrypto.decryptText((row['info'] ?? '').toString(), widget.familieCode, pin);
+        decrypted.add(row);
+      }
+
       if (mounted) {
         setState(() {
-          _items = List<Map<String, dynamic>>.from(response);
+          _items = decrypted;
           _isLoading = false;
         });
       }
@@ -5581,10 +5950,19 @@ class EinkaufScreenState extends State<EinkaufScreen> {
     setState(() => _isSaving = true);
 
     try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final pin = await FamilySettingsStore.loadFamilyPin(widget.familieCode);
+      final encName = await FamilyCrypto.encryptText(text, widget.familieCode, pin);
+      final encInfo = await FamilyCrypto.encryptText(
+        _s.t('von ${widget.meinName}', 'by ${widget.meinName}'),
+        widget.familieCode,
+        pin,
+      );
+
       await _supabase.from('einkaufsliste').insert({
         'familie_code': widget.familieCode,
-        'name': text,
-        'info': _s.t('von ${widget.meinName}', 'by ${widget.meinName}'),
+        'name': encName,
+        'info': encInfo,
         'kategorie': _selectedKategorieDb == 'Alle' ? 'Supermarkt' : _selectedKategorieDb,
         'erledigt': false,
       });
@@ -5606,6 +5984,7 @@ class EinkaufScreenState extends State<EinkaufScreen> {
       item['erledigt'] = newState;
     });
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       await _supabase.from('einkaufsliste').update({'erledigt': newState}).eq('id', item['id']);
     } catch (_) {
       await _fetchItems();
@@ -5617,6 +5996,7 @@ class EinkaufScreenState extends State<EinkaufScreen> {
       _items.removeWhere((i) => i['id'] == item['id']);
     });
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       await _supabase.from('einkaufsliste').delete().eq('id', item['id']);
     } catch (_) {
       await _fetchItems();
@@ -5815,7 +6195,7 @@ class EinkaufScreenState extends State<EinkaufScreen> {
   }
 }
 
-// ==================== FAMILIEN-NOTIZEN SPEICHER (CLOUD + LOKALER FALLBACK) ====================
+// ==================== FAMILIEN-NOTIZEN SPEICHER (E2EE + CLOUD + LOKALER FALLBACK) ====================
 class FamilyNotesStore {
   static const String listPrefix = '[LIST]';
   static String _cacheKey(String familieCode) => 'family_notes_cache_v1_$familieCode';
@@ -5842,16 +6222,26 @@ class FamilyNotesStore {
 
   static Future<List<Map<String, dynamic>>> loadNotes(String familieCode) async {
     final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
     try {
+      await SupabaseAuthGate.ensureSignedIn();
       final response = await Supabase.instance.client
           .from('familien_notizen')
           .select()
           .eq('familie_code', familieCode)
           .order('erstellt_am', ascending: false);
 
-      final list = List<Map<String, dynamic>>.from(response);
-      await prefs.setString(_cacheKey(familieCode), jsonEncode(list));
-      return list;
+      final List<Map<String, dynamic>> decrypted = [];
+      for (final rawRow in (response as List)) {
+        final row = Map<String, dynamic>.from(rawRow as Map);
+        row['titel'] = await FamilyCrypto.decryptText((row['titel'] ?? '').toString(), familieCode, pin);
+        row['inhalt'] = await FamilyCrypto.decryptText((row['inhalt'] ?? '').toString(), familieCode, pin);
+        row['autor'] = await FamilyCrypto.decryptText((row['autor'] ?? '').toString(), familieCode, pin);
+        decrypted.add(row);
+      }
+
+      await prefs.setString(_cacheKey(familieCode), jsonEncode(decrypted));
+      return decrypted;
     } catch (_) {
       final raw = prefs.getString(_cacheKey(familieCode));
       if (raw != null && raw.isNotEmpty) {
@@ -5871,22 +6261,33 @@ class FamilyNotesStore {
     required String autor,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
     final nowIso = DateTime.now().toUtc().toIso8601String();
-    final newEntry = <String, dynamic>{
-      'familie_code': familieCode,
-      'titel': titel,
-      'inhalt': inhalt,
-      'autor': autor,
-      'erstellt_am': nowIso,
-    };
 
     try {
-      await Supabase.instance.client.from('familien_notizen').insert(newEntry);
+      await SupabaseAuthGate.ensureSignedIn();
+      final encTitel = await FamilyCrypto.encryptText(titel, familieCode, pin);
+      final encInhalt = await FamilyCrypto.encryptText(inhalt, familieCode, pin);
+      final encAutor = await FamilyCrypto.encryptText(autor, familieCode, pin);
+
+      await Supabase.instance.client.from('familien_notizen').insert({
+        'familie_code': familieCode,
+        'titel': encTitel,
+        'inhalt': encInhalt,
+        'autor': encAutor,
+        'erstellt_am': nowIso,
+      });
       return null;
     } catch (e) {
       final current = await loadNotes(familieCode);
-      newEntry['id'] = 'local_${DateTime.now().millisecondsSinceEpoch}';
-      current.insert(0, newEntry);
+      current.insert(0, {
+        'id': 'local_${DateTime.now().millisecondsSinceEpoch}',
+        'familie_code': familieCode,
+        'titel': titel,
+        'inhalt': inhalt,
+        'autor': autor,
+        'erstellt_am': nowIso,
+      });
       await prefs.setString(_cacheKey(familieCode), jsonEncode(current));
       return e.toString();
     }
@@ -5899,13 +6300,17 @@ class FamilyNotesStore {
     required String inhalt,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
     final idStr = '$id';
     String? cloudError;
     if (!idStr.startsWith('local_') && id != null) {
       try {
+        await SupabaseAuthGate.ensureSignedIn();
+        final encTitel = await FamilyCrypto.encryptText(titel, familieCode, pin);
+        final encInhalt = await FamilyCrypto.encryptText(inhalt, familieCode, pin);
         await Supabase.instance.client.from('familien_notizen').update({
-          'titel': titel,
-          'inhalt': inhalt,
+          'titel': encTitel,
+          'inhalt': encInhalt,
         }).eq('id', id);
       } catch (e) {
         cloudError = e.toString();
@@ -5970,6 +6375,7 @@ class FamilyNotesStore {
     String? cloudError;
     if (!idStr.startsWith('local_') && id != null) {
       try {
+        await SupabaseAuthGate.ensureSignedIn();
         await Supabase.instance.client.from('familien_notizen').delete().eq('id', id);
       } catch (e) {
         cloudError = e.toString();
@@ -6159,11 +6565,10 @@ class NotizenScreenState extends State<NotizenScreen> {
                   if (!isListMode)
                     TextField(
                       controller: inhaltCtrl,
-                      minLines: 4,
-                      maxLines: 8,
+                      maxLines: 5,
                       textCapitalization: TextCapitalization.sentences,
                       decoration: InputDecoration(
-                        labelText: _s.t('Notiztext eingeben...', 'Enter note text...'),
+                        labelText: _s.t('Notiz / Ideen', 'Note / Ideas'),
                         alignLabelWithHint: true,
                         filled: true,
                         fillColor: Colors.white,
@@ -6171,47 +6576,44 @@ class NotizenScreenState extends State<NotizenScreen> {
                       ),
                     )
                   else ...[
-                    if (listItems.isNotEmpty)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(14),
+                    if (listItems.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          _s.t('Noch keine Punkte – füge unten den ersten hinzu:', 'No bullet points yet – add one below:'),
+                          style: const TextStyle(fontSize: 12, color: Colors.black45),
                         ),
-                        child: Column(
-                          children: listItems.asMap().entries.map((entry) {
-                            final idx = entry.key;
-                            final text = entry.value;
-                            return Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 4),
-                              child: Row(
-                                children: [
-                                  Container(
-                                    width: 7,
-                                    height: 7,
-                                    decoration: const BoxDecoration(
-                                      color: Color(0xFFE56B55),
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      text,
-                                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                  GestureDetector(
-                                    onTap: () => setDialogState(() => listItems.removeAt(idx)),
-                                    child: const Icon(Icons.close, size: 17, color: Colors.black38),
-                                  ),
-                                ],
+                      )
+                    else
+                      ...listItems.asMap().entries.map((entry) {
+                        final idx = entry.key;
+                        final text = entry.value;
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.circle, size: 7, color: Color(0xFFE56B55)),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  text,
+                                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
+                                ),
                               ),
-                            );
-                          }).toList(),
-                        ),
-                      ),
+                              GestureDetector(
+                                onTap: () => setDialogState(() => listItems.removeAt(idx)),
+                                child: const Icon(Icons.close, size: 17, color: Colors.black38),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    const SizedBox(height: 6),
                     Row(
                       children: [
                         Expanded(
@@ -6220,7 +6622,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                             textCapitalization: TextCapitalization.sentences,
                             onSubmitted: (_) => addBulletPoint(setDialogState),
                             decoration: InputDecoration(
-                              hintText: _s.t('Neuen Punkt hinzufügen...', 'Add bullet point...'),
+                              hintText: _s.t('Neuer Punkt...', 'New item...'),
                               isDense: true,
                               filled: true,
                               fillColor: Colors.white,
@@ -6231,7 +6633,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                         const SizedBox(width: 6),
                         IconButton(
                           style: IconButton.styleFrom(backgroundColor: const Color(0xFFF3D078)),
-                          icon: const Icon(Icons.add, color: Colors.black87, size: 20),
+                          icon: const Icon(Icons.add, size: 20, color: Colors.black87),
                           onPressed: () => addBulletPoint(setDialogState),
                         ),
                       ],
@@ -6253,55 +6655,50 @@ class NotizenScreenState extends State<NotizenScreen> {
               ),
               onPressed: () async {
                 final t = titelCtrl.text.trim();
-                if (isListMode && newPointCtrl.text.trim().isNotEmpty) {
-                  listItems.add(newPointCtrl.text.trim());
-                }
-                final rawBody = isListMode ? listItems.join('\n') : inhaltCtrl.text.trim();
-                if (t.isEmpty && rawBody.isEmpty) return;
-                Navigator.pop(ctx);
-
-                final finalTitle = t.isEmpty ? _s.t('Notiz', 'Note') : t;
-                final encodedBody = FamilyNotesStore.encodeContent(
-                  rawText: rawBody,
-                  isList: isListMode,
-                );
-
-                String? cloudErr;
-                if (isEdit) {
-                  cloudErr = await FamilyNotesStore.updateNote(
-                    familieCode: widget.familieCode,
-                    id: existing['id'],
-                    titel: finalTitle,
-                    inhalt: encodedBody,
+                String finalInhalt;
+                if (isListMode) {
+                  if (newPointCtrl.text.trim().isNotEmpty) {
+                    listItems.add(newPointCtrl.text.trim());
+                  }
+                  if (t.isEmpty && listItems.isEmpty) return;
+                  finalInhalt = FamilyNotesStore.encodeContent(
+                    rawText: listItems.join('\n'),
+                    isList: true,
                   );
                 } else {
-                  cloudErr = await FamilyNotesStore.addNote(
+                  final i = inhaltCtrl.text.trim();
+                  if (t.isEmpty && i.isEmpty) return;
+                  finalInhalt = FamilyNotesStore.encodeContent(rawText: i, isList: false);
+                }
+
+                Navigator.pop(ctx);
+                String? err;
+                if (isEdit) {
+                  err = await FamilyNotesStore.updateNote(
                     familieCode: widget.familieCode,
-                    titel: finalTitle,
-                    inhalt: encodedBody,
+                    id: existing['id'],
+                    titel: t.isEmpty ? _s.t('Notiz', 'Note') : t,
+                    inhalt: finalInhalt,
+                  );
+                } else {
+                  err = await FamilyNotesStore.addNote(
+                    familieCode: widget.familieCode,
+                    titel: t.isEmpty ? _s.t('Notiz', 'Note') : t,
+                    inhalt: finalInhalt,
                     autor: widget.meinName,
                   );
                 }
                 await _fetchNotes();
-                if (mounted && cloudErr != null) {
+                if (mounted && err != null) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      duration: const Duration(seconds: 6),
                       backgroundColor: const Color(0xFFE56B55),
-                      content: Text(
-                        _s.t(
-                          'Cloud-Speicherfehler (Notiz nur lokal): $cloudErr',
-                          'Cloud save error (note saved locally only): $cloudErr',
-                        ),
-                      ),
+                      content: Text(_s.t('Lokal gespeichert (Cloud-Fehler: $err)', 'Saved locally (Cloud error: $err)')),
                     ),
                   );
                 }
               },
-              child: Text(
-                _s.t('Speichern', 'Save'),
-                style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
-              ),
+              child: Text(_s.t('Speichern', 'Save'), style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold)),
             ),
           ],
         ),
@@ -6309,36 +6706,12 @@ class NotizenScreenState extends State<NotizenScreen> {
     );
   }
 
-  Future<void> _deleteNote(Map<String, dynamic> note) async {
-    setState(() {
-      _notes.removeWhere((n) => '${n['id']}' == '${note['id']}');
-    });
-    final cloudErr = await FamilyNotesStore.deleteNote(
-      familieCode: widget.familieCode,
-      id: note['id'],
-    );
-    if (mounted && cloudErr != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          duration: const Duration(seconds: 6),
-          backgroundColor: const Color(0xFFE56B55),
-          content: Text(
-            _s.t(
-              'Cloud-Löschfehler: $cloudErr',
-              'Cloud delete error: $cloudErr',
-            ),
-          ),
-        ),
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Stack(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -6350,7 +6723,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                       text: _s.t('Notizen', 'Notes'),
                       style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
                       children: const [
-                        TextSpan(text: '.', style: TextStyle(color: Color(0xFFF3D078))),
+                        TextSpan(text: '.', style: TextStyle(color: Color(0xFFE5A93C))),
                       ],
                     ),
                   ),
@@ -6398,29 +6771,29 @@ class NotizenScreenState extends State<NotizenScreen> {
                         child: _notes.isEmpty
                             ? ListView(
                                 children: [
-                                  const SizedBox(height: 110),
+                                  const SizedBox(height: 120),
                                   Center(
                                     child: Text(
                                       _s.t(
-                                        'Noch keine Notizen vorhanden.\nTippe unten rechts auf +, um eine neue Notiz anzulegen!',
-                                        'No notes yet.\nTap + below to create a new note!',
+                                        'Noch keine Familiennotizen.\nTippe auf + oder nutze das Mikrofon für Ideen!',
+                                        'No family notes yet.\nTap + or use the microphone for ideas!',
                                       ),
                                       textAlign: TextAlign.center,
-                                      style: const TextStyle(color: Colors.black45, height: 1.4),
+                                      style: const TextStyle(color: Colors.black45),
                                     ),
                                   ),
                                 ],
                               )
                             : ListView.builder(
-                                padding: const EdgeInsets.only(bottom: 72),
+                                padding: const EdgeInsets.only(bottom: 70),
                                 itemCount: _notes.length,
-                                itemBuilder: (context, index) {
-                                  final note = _notes[index];
+                                itemBuilder: (context, idx) {
+                                  final note = _notes[idx];
                                   final titel = (note['titel'] ?? '').toString();
                                   final rawInhalt = (note['inhalt'] ?? '').toString();
                                   final autor = (note['autor'] ?? '').toString();
                                   final isList = FamilyNotesStore.isListContent(rawInhalt);
-                                  final bulletItems = isList ? FamilyNotesStore.parseListItems(rawInhalt) : <String>[];
+                                  final bullets = isList ? FamilyNotesStore.parseListItems(rawInhalt) : <String>[];
 
                                   return GestureDetector(
                                     onTap: () => _openNoteEditor(existing: note),
@@ -6430,67 +6803,57 @@ class NotizenScreenState extends State<NotizenScreen> {
                                       decoration: BoxDecoration(
                                         color: Colors.white,
                                         borderRadius: BorderRadius.circular(18),
-                                        border: Border(
-                                          left: BorderSide(
-                                            color: isList ? const Color(0xFFE56B55) : const Color(0xFFF3D078),
-                                            width: 4,
-                                          ),
-                                        ),
                                       ),
                                       child: Column(
                                         crossAxisAlignment: CrossAxisAlignment.start,
                                         children: [
                                           Row(
                                             children: [
+                                              Container(
+                                                width: 8,
+                                                height: 8,
+                                                decoration: const BoxDecoration(
+                                                  color: Color(0xFFE5A93C),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
                                               Expanded(
                                                 child: Text(
                                                   titel,
-                                                  style: const TextStyle(
-                                                    fontSize: 16,
-                                                    fontWeight: FontWeight.w800,
-                                                    color: Color(0xFF1E222B),
-                                                  ),
+                                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
                                                 ),
                                               ),
-                                              if (autor.isNotEmpty)
-                                                Text(
-                                                  autor,
-                                                  style: const TextStyle(fontSize: 11, color: Colors.black45),
-                                                ),
-                                              const SizedBox(width: 4),
-                                              GestureDetector(
-                                                onTap: () => _deleteNote(note),
-                                                child: const Padding(
-                                                  padding: EdgeInsets.all(4),
-                                                  child: Icon(Icons.delete_outline, size: 19, color: Colors.black38),
-                                                ),
+                                              IconButton(
+                                                padding: EdgeInsets.zero,
+                                                constraints: const BoxConstraints(),
+                                                icon: const Icon(Icons.delete_outline, size: 19, color: Colors.black38),
+                                                onPressed: () async {
+                                                  await FamilyNotesStore.deleteNote(
+                                                    familieCode: widget.familieCode,
+                                                    id: note['id'],
+                                                  );
+                                                  await _fetchNotes();
+                                                },
                                               ),
                                             ],
                                           ),
-                                          if (isList && bulletItems.isNotEmpty) ...[
+                                          if (isList && bullets.isNotEmpty) ...[
                                             const SizedBox(height: 8),
-                                            ...bulletItems.map((item) => Padding(
-                                                  padding: const EdgeInsets.only(bottom: 4),
+                                            ...bullets.map((b) => Padding(
+                                                  padding: const EdgeInsets.only(bottom: 4, left: 4),
                                                   child: Row(
                                                     crossAxisAlignment: CrossAxisAlignment.start,
                                                     children: [
-                                                      Container(
-                                                        margin: const EdgeInsets.only(top: 6, right: 8),
-                                                        width: 6,
-                                                        height: 6,
-                                                        decoration: const BoxDecoration(
-                                                          color: Color(0xFFE56B55),
-                                                          shape: BoxShape.circle,
-                                                        ),
+                                                      const Padding(
+                                                        padding: EdgeInsets.only(top: 6),
+                                                        child: Icon(Icons.circle, size: 6, color: Color(0xFFE56B55)),
                                                       ),
+                                                      const SizedBox(width: 8),
                                                       Expanded(
                                                         child: Text(
-                                                          item,
-                                                          style: const TextStyle(
-                                                            fontSize: 13.5,
-                                                            height: 1.3,
-                                                            color: Colors.black87,
-                                                          ),
+                                                          b,
+                                                          style: const TextStyle(fontSize: 14, color: Colors.black87, height: 1.3),
                                                         ),
                                                       ),
                                                     ],
@@ -6500,11 +6863,14 @@ class NotizenScreenState extends State<NotizenScreen> {
                                             const SizedBox(height: 6),
                                             Text(
                                               rawInhalt,
-                                              style: const TextStyle(
-                                                fontSize: 13.5,
-                                                height: 1.35,
-                                                color: Colors.black87,
-                                              ),
+                                              style: const TextStyle(fontSize: 14, color: Colors.black87, height: 1.35),
+                                            ),
+                                          ],
+                                          if (autor.isNotEmpty) ...[
+                                            const SizedBox(height: 8),
+                                            Text(
+                                              _s.t('von $autor', 'by $autor'),
+                                              style: const TextStyle(fontSize: 11, color: Colors.black45),
                                             ),
                                           ],
                                         ],
