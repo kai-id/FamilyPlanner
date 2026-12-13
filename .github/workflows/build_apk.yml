@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & AAB
 
 on:
   push:
@@ -34,13 +34,18 @@ jobs:
             adaptive_icon_foreground: "assets/icon.png"
           EOF
           dart run flutter_launcher_icons
-      - name: APK bauen
+      - name: APK & App Bundle (.aab) bauen
         run: |
           flutter pub get
           flutter build apk --release
+          flutter build appbundle --release
       - name: APK zum Download bereitstellen
         uses: actions/upload-artifact@v4
         with:
           name: Familien-App-APK
           path: build/app/outputs/flutter-apk/app-release.apk
-          
+      - name: App Bundle (.aab) für Play Store bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Familien-App-AAB
+          path: build/app/outputs/bundle/release/app-release.aab
