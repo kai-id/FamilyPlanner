@@ -1,4 +1,4 @@
-package com.example.familienplaner
+package io.github.kai_id.familienplaner
 
 import android.Manifest
 import android.app.AlarmManager
