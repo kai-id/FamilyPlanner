@@ -107,7 +107,9 @@ jobs:
             adaptive_icon_background: "#F6F4EE"
             adaptive_icon_foreground: "assets/icon.png"
           EOF
+          flutter pub get
           dart run flutter_launcher_icons
+
 
       - name: Signierte APK & AAB bauen
         run: |
