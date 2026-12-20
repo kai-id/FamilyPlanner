@@ -4021,6 +4021,18 @@ class KalenderScreenState extends State<KalenderScreen> {
             'Erledigt! Nächster Termin: ${updated.nextDueAt} (${updated.person})',
             'Done! Next due: ${updated.nextDueAt} (${updated.person})',
           )),
+          action: SnackBarAction(
+            label: _s.t('Rückgängig', 'Undo'),
+            textColor: const Color(0xFFF3D078),
+            onPressed: () async {
+              await FamilyChoresStore.saveChore(
+                familieCode: widget.familieCode,
+                chore: chore,
+                isNew: false,
+              );
+              await _loadCloudChores();
+            },
+          ),
         ),
       );
     }
@@ -6566,6 +6578,29 @@ class ChoreItem {
     );
   }
 
+  String? get nextPersonInRotation {
+    if (rotation.length <= 1) return null;
+    final idx = rotation.indexWhere((n) => n.toLowerCase() == person.toLowerCase());
+    final nextIdx = idx == -1 ? 0 : (idx + 1) % rotation.length;
+    return rotation[nextIdx];
+  }
+
+  ChoreItem skipCurrentPerson() {
+    final nextPerson = nextPersonInRotation ?? person;
+    return ChoreItem(
+      id: id,
+      titel: titel,
+      raum: raum,
+      person: nextPerson,
+      rotation: rotation,
+      cycleType: cycleType,
+      cycleInterval: cycleInterval,
+      cycleWeekday: cycleWeekday,
+      lastDoneAt: lastDoneAt,
+      nextDueAt: nextDueAt,
+    );
+  }
+
   Map<String, dynamic> toLocalJson() => {
         'id': id,
         'titel': titel,
@@ -6685,14 +6720,30 @@ class FamilyChoresStore {
         'updated_at': DateTime.now().toUtc().toIso8601String(),
       };
 
+      String finalId = chore.id;
       if (isNew || chore.id.startsWith('local_')) {
-        await Supabase.instance.client.from('familien_putzplan').insert(payload);
+        final inserted = await Supabase.instance.client
+            .from('familien_putzplan')
+            .insert(payload)
+            .select()
+            .maybeSingle();
+        if (inserted != null && inserted['id'] != null) {
+          finalId = inserted['id'].toString();
+        }
       } else {
         await Supabase.instance.client.from('familien_putzplan').update(payload).eq('id', chore.id);
       }
+      await ReminderNotificationHelper.cancelReminderNotification('chore_$finalId');
+      await ReminderNotificationHelper.scheduleReminderNotification(
+        taskId: 'chore_$finalId',
+        titel: '🧹 ${chore.titel}',
+        datumIso: chore.nextDueAt,
+        uhrzeit: '08:00',
+        person: chore.person,
+      );
       return null;
     } catch (e) {
-      final list = await loadChores(familieCode);
+      final list = await _loadLocalCacheOnly(familieCode);
       if (isNew) {
         list.add(ChoreItem(
           id: 'local_${DateTime.now().millisecondsSinceEpoch}',
@@ -6729,10 +6780,25 @@ class FamilyChoresStore {
         err = e.toString();
       }
     }
-    final list = await loadChores(familieCode);
+    await ReminderNotificationHelper.cancelReminderNotification('chore_$id');
+    final list = await _loadLocalCacheOnly(familieCode);
     list.removeWhere((c) => c.id == id);
     await prefs.setString(_cacheKey(familieCode), jsonEncode(list.map((c) => c.toLocalJson()).toList()));
     return err;
+  }
+
+  static Future<List<ChoreItem>> _loadLocalCacheOnly(String familieCode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_cacheKey(familieCode));
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        return decoded
+            .map((e) => ChoreItem.fromLocalJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+      } catch (_) {}
+    }
+    return [];
   }
 }
 
@@ -6847,6 +6913,40 @@ class NotizenScreenState extends State<NotizenScreen> {
                   )
                 : _s.t('Lokal gespeichert ($err)', 'Saved locally ($err)'),
           ),
+          action: SnackBarAction(
+            label: _s.t('Rückgängig', 'Undo'),
+            textColor: const Color(0xFFF3D078),
+            onPressed: () async {
+              await FamilyChoresStore.saveChore(
+                familieCode: widget.familieCode,
+                chore: chore,
+                isNew: false,
+              );
+              await _fetchAll();
+            },
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _skipChorePerson(ChoreItem chore) async {
+    HapticFeedback.selectionClick();
+    final updated = chore.skipCurrentPerson();
+    await FamilyChoresStore.saveChore(
+      familieCode: widget.familieCode,
+      chore: updated,
+      isNew: false,
+    );
+    await _fetchAll();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFF1E222B),
+          content: Text(_s.t(
+            'Übersprungen! Jetzt dran: ${updated.person}',
+            'Skipped! Now assigned to: ${updated.person}',
+          )),
         ),
       );
     }
@@ -6860,6 +6960,9 @@ class NotizenScreenState extends State<NotizenScreen> {
 
     String cycleType = existing?.cycleType ?? 'weekly';
     int selectedWeekday = existing?.cycleWeekday ?? DateTime.sunday;
+    DateTime startDate = existing != null
+        ? (DateTime.tryParse(existing.nextDueAt) ?? DateTime.now())
+        : DateTime.now();
     String selectedPerson = existing?.person ??
         (widget.familyMembers.isNotEmpty ? widget.familyMembers.first.name : widget.meinName);
     final Set<String> rotationSet = existing != null && existing.rotation.isNotEmpty
@@ -6996,6 +7099,44 @@ class NotizenScreenState extends State<NotizenScreen> {
                   ],
                   const SizedBox(height: 12),
                   Text(
+                    isEdit
+                        ? _s.t('NÄCHSTER FÄLLIGKEITSTAG', 'NEXT DUE DATE')
+                        : _s.t('START-TAG', 'START DATE'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  GestureDetector(
+                    onTap: () async {
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: startDate,
+                        firstDate: DateTime(2020),
+                        lastDate: DateTime(2035),
+                      );
+                      if (picked != null) {
+                        setDialogState(() => startDate = picked);
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            _s.formatDayMonthYear(startDate),
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                          ),
+                          const Icon(Icons.calendar_today_rounded, size: 18, color: Color(0xFFE56B55)),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
                     _s.t('ZUSTÄNDIGE PERSON', 'ASSIGNED PERSON'),
                     style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
                   ),
@@ -7085,13 +7226,9 @@ class NotizenScreenState extends State<NotizenScreen> {
                 if (title.isEmpty) return;
                 final interval = int.tryParse(intervalCtrl.text.trim()) ?? 1;
                 final safeInterval = interval < 1 ? 1 : interval;
-                final nextDue = isEdit
-                    ? existing.nextDueAt
-                    : ChoreItem.formatIso(ChoreItem.calculateInitialDueDate(
-                        cycleType: cycleType,
-                        interval: safeInterval,
-                        weekday: cycleType == 'weekly' ? selectedWeekday : null,
-                      ));
+                final nextDue = ChoreItem.formatIso(
+                  DateTime(startDate.year, startDate.month, startDate.day),
+                );
 
                 final item = ChoreItem(
                   id: existing?.id ?? 'local_new',
@@ -7638,8 +7775,8 @@ class NotizenScreenState extends State<NotizenScreen> {
                                       ),
                                       const SizedBox(width: 5),
                                       Text(
-                                        chore.rotation.length > 1
-                                            ? '${chore.person} (↻)'
+                                        chore.nextPersonInRotation != null
+                                            ? '${chore.person} (↻ ${chore.nextPersonInRotation})'
                                             : chore.person,
                                         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.black87),
                                       ),
@@ -7658,9 +7795,22 @@ class NotizenScreenState extends State<NotizenScreen> {
                                       color: isOverdue ? const Color(0xFFE56B55) : Colors.black54,
                                     ),
                                   ),
+                                  if (chore.lastDoneAt != null && chore.lastDoneAt!.isNotEmpty)
+                                    Text(
+                                      _s.t('Zuletzt: ${chore.lastDoneAt}', 'Last done: ${chore.lastDoneAt}'),
+                                      style: const TextStyle(fontSize: 10.5, color: Colors.black38),
+                                    ),
                                 ],
                               ),
                             ),
+                            if (chore.rotation.length > 1)
+                              IconButton(
+                                tooltip: _s.t('Person überspringen', 'Skip person'),
+                                padding: const EdgeInsets.only(right: 6),
+                                constraints: const BoxConstraints(),
+                                icon: const Icon(Icons.skip_next_rounded, size: 20, color: Colors.black45),
+                                onPressed: () => _skipChorePerson(chore),
+                              ),
                             IconButton(
                               padding: EdgeInsets.zero,
                               constraints: const BoxConstraints(),
