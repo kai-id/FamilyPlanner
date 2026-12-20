@@ -2189,6 +2189,7 @@ class _MainNavigationState extends State<MainNavigation> {
   final GlobalKey<KalenderScreenState> _kalenderKey = GlobalKey<KalenderScreenState>();
   final GlobalKey<EinkaufScreenState> _einkaufKey = GlobalKey<EinkaufScreenState>();
   final GlobalKey<NotizenScreenState> _notizenKey = GlobalKey<NotizenScreenState>();
+  final GlobalKey<PutzplanScreenState> _putzplanKey = GlobalKey<PutzplanScreenState>();
 
   int _selectedIndex = 0;
   int _refreshTick = 0;
@@ -2222,6 +2223,8 @@ class _MainNavigationState extends State<MainNavigation> {
       _einkaufKey.currentState?.triggerQuickAdd();
     } else if (_selectedIndex == 2) {
       _notizenKey.currentState?.openNewNoteEditor();
+    } else if (_selectedIndex == 3) {
+      _putzplanKey.currentState?.openNewChoreEditor();
     }
   }
 
@@ -3649,6 +3652,18 @@ class _MainNavigationState extends State<MainNavigation> {
           onOpenSettings: _openSettingsDialog,
         ),
       ),
+      KeyedSubtree(
+        key: ValueKey('putz_${_refreshTick}_${widget.lang}_$aiActive'),
+        child: PutzplanScreen(
+          key: _putzplanKey,
+          familieCode: widget.familieCode,
+          meinName: widget.meinName,
+          lang: widget.lang,
+          aiActive: aiActive,
+          familyMembers: _familyMembers,
+          onOpenSettings: _openSettingsDialog,
+        ),
+      ),
     ];
 
     final displayTranscript = _combinedTranscript;
@@ -3801,6 +3816,7 @@ class _MainNavigationState extends State<MainNavigation> {
                       _buildNavItem(Icons.calendar_today_rounded, _s.t('Kalender', 'Calendar'), 0),
                       _buildNavItem(Icons.shopping_bag_outlined, _s.t('Einkauf', 'Shopping'), 1),
                       _buildNavItem(Icons.sticky_note_2_outlined, _s.t('Notizen', 'Notes'), 2),
+                      _buildNavItem(Icons.cleaning_services_outlined, _s.t('Putzplan', 'Chores'), 3),
                     ],
                   ),
                 ),
@@ -6802,7 +6818,156 @@ class FamilyChoresStore {
   }
 }
 
-// ==================== NOTIZEN & PUTZPLAN SCREEN (UNTER-TAB) ====================
+
+// ==================== PUTZPLAN LOG (OPTION B: SUPABASE putzplan_log + LOKAL) ====================
+class ChoreLogEntry {
+  final String id;
+  final String choreId;
+  final String titel;
+  final String person;
+  final String erledigtAm; // YYYY-MM-DD
+
+  const ChoreLogEntry({
+    required this.id,
+    required this.choreId,
+    required this.titel,
+    required this.person,
+    required this.erledigtAm,
+  });
+
+  Map<String, dynamic> toLocalJson() => {
+        'id': id,
+        'chore_id': choreId,
+        'titel': titel,
+        'person': person,
+        'erledigt_am': erledigtAm,
+      };
+
+  factory ChoreLogEntry.fromLocalJson(Map<String, dynamic> m) => ChoreLogEntry(
+        id: (m['id'] ?? '').toString(),
+        choreId: (m['chore_id'] ?? '').toString(),
+        titel: (m['titel'] ?? '').toString(),
+        person: (m['person'] ?? '').toString(),
+        erledigtAm: (m['erledigt_am'] ?? ChoreItem.formatIso(DateTime.now())).toString(),
+      );
+}
+
+extension FamilyChoresLogExt on FamilyChoresStore {
+  static String _logCacheKey(String familieCode) => 'family_chores_log_v1_$familieCode';
+
+  static Future<List<ChoreLogEntry>> loadLogs(String familieCode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
+    try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final response = await Supabase.instance.client
+          .from('putzplan_log')
+          .select()
+          .eq('familie_code', familieCode)
+          .order('erledigt_am', ascending: false);
+
+      final List<ChoreLogEntry> result = [];
+      for (final raw in (response as List)) {
+        final row = Map<String, dynamic>.from(raw as Map);
+        final decTitel = await FamilyCrypto.decryptText((row['titel'] ?? '').toString(), familieCode, pin);
+        final decPerson = await FamilyCrypto.decryptText((row['person'] ?? '').toString(), familieCode, pin);
+        result.add(ChoreLogEntry(
+          id: (row['id'] ?? '').toString(),
+          choreId: (row['chore_id'] ?? '').toString(),
+          titel: decTitel,
+          person: decPerson,
+          erledigtAm: (row['erledigt_am'] ?? '').toString(),
+        ));
+      }
+      await prefs.setString(_logCacheKey(familieCode), jsonEncode(result.map((e) => e.toLocalJson()).toList()));
+      return result;
+    } catch (_) {
+      final raw = prefs.getString(_logCacheKey(familieCode));
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw) as List<dynamic>;
+          return decoded
+              .map((e) => ChoreLogEntry.fromLocalJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        } catch (_) {}
+      }
+      return [];
+    }
+  }
+
+  static Future<String?> addLogEntry({
+    required String familieCode,
+    required String choreId,
+    required String titel,
+    required String person,
+    required String erledigtAm,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pin = await FamilySettingsStore.loadFamilyPin(familieCode);
+    try {
+      await SupabaseAuthGate.ensureSignedIn();
+      final encTitel = await FamilyCrypto.encryptText(titel, familieCode, pin);
+      final encPerson = await FamilyCrypto.encryptText(person, familieCode, pin);
+      final inserted = await Supabase.instance.client
+          .from('putzplan_log')
+          .insert({
+            'familie_code': familieCode,
+            'chore_id': choreId,
+            'titel': encTitel,
+            'person': encPerson,
+            'erledigt_am': erledigtAm,
+          })
+          .select()
+          .maybeSingle();
+      return inserted?['id']?.toString();
+    } catch (_) {
+      final localId = 'log_${DateTime.now().millisecondsSinceEpoch}';
+      final raw = prefs.getString(_logCacheKey(familieCode));
+      List<ChoreLogEntry> list = [];
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          list = (jsonDecode(raw) as List<dynamic>)
+              .map((e) => ChoreLogEntry.fromLocalJson(Map<String, dynamic>.from(e as Map)))
+              .toList();
+        } catch (_) {}
+      }
+      list.insert(0, ChoreLogEntry(
+        id: localId,
+        choreId: choreId,
+        titel: titel,
+        person: person,
+        erledigtAm: erledigtAm,
+      ));
+      await prefs.setString(_logCacheKey(familieCode), jsonEncode(list.map((e) => e.toLocalJson()).toList()));
+      return localId;
+    }
+  }
+
+  static Future<void> deleteLogEntry({
+    required String familieCode,
+    required String logId,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!logId.startsWith('log_')) {
+      try {
+        await SupabaseAuthGate.ensureSignedIn();
+        await Supabase.instance.client.from('putzplan_log').delete().eq('id', logId);
+      } catch (_) {}
+    }
+    final raw = prefs.getString(_logCacheKey(familieCode));
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final list = (jsonDecode(raw) as List<dynamic>)
+            .map((e) => ChoreLogEntry.fromLocalJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+        list.removeWhere((e) => e.id == logId);
+        await prefs.setString(_logCacheKey(familieCode), jsonEncode(list.map((e) => e.toLocalJson()).toList()));
+      } catch (_) {}
+    }
+  }
+}
+
+// ==================== NOTIZEN SCREEN (REIN FÜR NOTIZEN) ====================
 class NotizenScreen extends StatefulWidget {
   final String familieCode;
   final String meinName;
@@ -6826,18 +6991,9 @@ class NotizenScreen extends StatefulWidget {
 }
 
 class NotizenScreenState extends State<NotizenScreen> {
-  void openNewNoteEditor() {
-    if (_subTabIndex == 1) {
-      _openChoreEditor();
-    } else {
-      _openNoteEditor();
-    }
-  }
+  void openNewNoteEditor() => _openNoteEditor();
 
-  int _subTabIndex = 0; // 0 = Notizen, 1 = Putzplan
   List<Map<String, dynamic>> _notes = [];
-  List<ChoreItem> _chores = [];
-  String _choreFilter = 'Alle'; // 'Alle' | 'Überfällig' | 'Heute' | <Name>
   bool _isLoading = true;
 
   bool get _isEn => widget.lang == 'en';
@@ -6851,420 +7007,13 @@ class NotizenScreenState extends State<NotizenScreen> {
 
   Future<void> _fetchAll() async {
     setState(() => _isLoading = true);
-    final results = await Future.wait([
-      FamilyNotesStore.loadNotes(widget.familieCode),
-      FamilyChoresStore.loadChores(widget.familieCode),
-    ]);
+    final notes = await FamilyNotesStore.loadNotes(widget.familieCode);
     if (mounted) {
       setState(() {
-        _notes = results[0] as List<Map<String, dynamic>>;
-        _chores = results[1] as List<ChoreItem>;
+        _notes = notes;
         _isLoading = false;
       });
     }
-  }
-
-  Color _colorForPerson(String name) {
-    final lower = name.trim().toLowerCase();
-    for (final m in widget.familyMembers) {
-      if (m.name.trim().toLowerCase() == lower) return m.color;
-    }
-    return const Color(0xFFE5A93C);
-  }
-
-  String _cycleLabel(ChoreItem c) {
-    switch (c.cycleType) {
-      case 'daily':
-        return _s.t('Täglich', 'Daily');
-      case 'interval_days':
-        return _s.t('Alle ${c.cycleInterval} Tage', 'Every ${c.cycleInterval} days');
-      case 'monthly':
-        return c.cycleInterval == 1
-            ? _s.t('Monatlich', 'Monthly')
-            : _s.t('Alle ${c.cycleInterval} Monate', 'Every ${c.cycleInterval} months');
-      case 'weekly':
-      default:
-        final wdIdx = ((c.cycleWeekday ?? 7) - 1).clamp(0, 6);
-        final wdName = _s.wochentageLang[wdIdx];
-        return c.cycleInterval == 1
-            ? _s.t('Jeden $wdName', 'Every $wdName')
-            : _s.t('Alle ${c.cycleInterval} Wo. ($wdName)', 'Every ${c.cycleInterval} wks ($wdName)');
-    }
-  }
-
-  Future<void> _completeChore(ChoreItem chore) async {
-    HapticFeedback.selectionClick();
-    final updated = chore.markCompleted();
-    final err = await FamilyChoresStore.saveChore(
-      familieCode: widget.familieCode,
-      chore: updated,
-      isNew: false,
-    );
-    await _fetchAll();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: err == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
-          content: Text(
-            err == null
-                ? _s.t(
-                    'Erledigt! Nächster Termin: ${updated.nextDueAt} (${updated.person})',
-                    'Done! Next due: ${updated.nextDueAt} (${updated.person})',
-                  )
-                : _s.t('Lokal gespeichert ($err)', 'Saved locally ($err)'),
-          ),
-          action: SnackBarAction(
-            label: _s.t('Rückgängig', 'Undo'),
-            textColor: const Color(0xFFF3D078),
-            onPressed: () async {
-              await FamilyChoresStore.saveChore(
-                familieCode: widget.familieCode,
-                chore: chore,
-                isNew: false,
-              );
-              await _fetchAll();
-            },
-          ),
-        ),
-      );
-    }
-  }
-
-  Future<void> _skipChorePerson(ChoreItem chore) async {
-    HapticFeedback.selectionClick();
-    final updated = chore.skipCurrentPerson();
-    await FamilyChoresStore.saveChore(
-      familieCode: widget.familieCode,
-      chore: updated,
-      isNew: false,
-    );
-    await _fetchAll();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: const Color(0xFF1E222B),
-          content: Text(_s.t(
-            'Übersprungen! Jetzt dran: ${updated.person}',
-            'Skipped! Now assigned to: ${updated.person}',
-          )),
-        ),
-      );
-    }
-  }
-
-  void _openChoreEditor({ChoreItem? existing}) {
-    final isEdit = existing != null;
-    final titelCtrl = TextEditingController(text: existing?.titel ?? '');
-    final raumCtrl = TextEditingController(text: existing?.raum ?? '');
-    final intervalCtrl = TextEditingController(text: '${existing?.cycleInterval ?? 1}');
-
-    String cycleType = existing?.cycleType ?? 'weekly';
-    int selectedWeekday = existing?.cycleWeekday ?? DateTime.sunday;
-    DateTime startDate = existing != null
-        ? (DateTime.tryParse(existing.nextDueAt) ?? DateTime.now())
-        : DateTime.now();
-    String selectedPerson = existing?.person ??
-        (widget.familyMembers.isNotEmpty ? widget.familyMembers.first.name : widget.meinName);
-    final Set<String> rotationSet = existing != null && existing.rotation.isNotEmpty
-        ? existing.rotation.toSet()
-        : {};
-    bool useRotation = rotationSet.length > 1;
-
-    final memberNames = widget.familyMembers.isNotEmpty
-        ? widget.familyMembers.map((m) => m.name).toList()
-        : [widget.meinName];
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFFF6F4EE),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-          title: Text(
-            isEdit
-                ? _s.t('Aufgabe bearbeiten', 'Edit Chore')
-                : _s.t('Neue Putzaufgabe', 'New Chore'),
-            style: const TextStyle(fontWeight: FontWeight.w800),
-          ),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: titelCtrl,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: InputDecoration(
-                      labelText: _s.t('Aufgabe (z. B. Bad putzen)', 'Task (e.g. Clean bathroom)'),
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: raumCtrl,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: InputDecoration(
-                      labelText: _s.t('Raum (optional, z. B. Bad)', 'Room (optional, e.g. Bathroom)'),
-                      filled: true,
-                      fillColor: Colors.white,
-                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    _s.t('ZYKLUS', 'CYCLE'),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      ('daily', _s.t('Täglich', 'Daily')),
-                      ('weekly', _s.t('Wöchentlich', 'Weekly')),
-                      ('interval_days', _s.t('Alle X Tage', 'Every X days')),
-                      ('monthly', _s.t('Monatlich', 'Monthly')),
-                    ].map((entry) {
-                      final active = cycleType == entry.$1;
-                      return ChoiceChip(
-                        label: Text(entry.$2),
-                        selected: active,
-                        selectedColor: const Color(0xFFF3D078),
-                        backgroundColor: Colors.white,
-                        onSelected: (_) => setDialogState(() => cycleType = entry.$1),
-                      );
-                    }).toList(),
-                  ),
-                  if (cycleType == 'interval_days' || cycleType == 'weekly' || cycleType == 'monthly') ...[
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Text(
-                          cycleType == 'interval_days'
-                              ? _s.t('Alle', 'Every')
-                              : _s.t('Intervall', 'Interval'),
-                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 64,
-                          child: TextField(
-                            controller: intervalCtrl,
-                            keyboardType: TextInputType.number,
-                            textAlign: TextAlign.center,
-                            decoration: InputDecoration(
-                              isDense: true,
-                              filled: true,
-                              fillColor: Colors.white,
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          cycleType == 'interval_days'
-                              ? _s.t('Tage', 'days')
-                              : (cycleType == 'weekly' ? _s.t('Woche(n)', 'week(s)') : _s.t('Monat(e)', 'month(s)')),
-                          style: const TextStyle(fontSize: 13, color: Colors.black54),
-                        ),
-                      ],
-                    ),
-                  ],
-                  if (cycleType == 'weekly') ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      _s.t('Wochentag', 'Weekday'),
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.black54),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 4,
-                      runSpacing: 4,
-                      children: List.generate(7, (idx) {
-                        final wd = idx + 1;
-                        final active = selectedWeekday == wd;
-                        return ChoiceChip(
-                          label: Text(_s.wochentageKurz[idx], style: const TextStyle(fontSize: 12)),
-                          selected: active,
-                          selectedColor: const Color(0xFFE56B55).withOpacity(0.25),
-                          backgroundColor: Colors.white,
-                          onSelected: (_) => setDialogState(() => selectedWeekday = wd),
-                        );
-                      }),
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  Text(
-                    isEdit
-                        ? _s.t('NÄCHSTER FÄLLIGKEITSTAG', 'NEXT DUE DATE')
-                        : _s.t('START-TAG', 'START DATE'),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
-                  ),
-                  const SizedBox(height: 6),
-                  GestureDetector(
-                    onTap: () async {
-                      final picked = await showDatePicker(
-                        context: ctx,
-                        initialDate: startDate,
-                        firstDate: DateTime(2020),
-                        lastDate: DateTime(2035),
-                      );
-                      if (picked != null) {
-                        setDialogState(() => startDate = picked);
-                      }
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            _s.formatDayMonthYear(startDate),
-                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-                          ),
-                          const Icon(Icons.calendar_today_rounded, size: 18, color: Color(0xFFE56B55)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    _s.t('ZUSTÄNDIGE PERSON', 'ASSIGNED PERSON'),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: memberNames.map((name) {
-                      final active = selectedPerson == name;
-                      final col = _colorForPerson(name);
-                      return ChoiceChip(
-                        avatar: CircleAvatar(backgroundColor: col, radius: 6),
-                        label: Text(name),
-                        selected: active,
-                        selectedColor: col.withOpacity(0.25),
-                        backgroundColor: Colors.white,
-                        onSelected: (_) => setDialogState(() => selectedPerson = name),
-                      );
-                    }).toList(),
-                  ),
-                  if (memberNames.length > 1) ...[
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      activeColor: const Color(0xFFE56B55),
-                      title: Text(
-                        _s.t('Reihum rotieren', 'Rotate automatically'),
-                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-                      ),
-                      subtitle: Text(
-                        _s.t(
-                          'Wechselt nach jedem Abhaken automatisch zur nächsten Person',
-                          'Automatically assigns the next person after completion',
-                        ),
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      value: useRotation,
-                      onChanged: (v) {
-                        setDialogState(() {
-                          useRotation = v;
-                          if (v && rotationSet.isEmpty) {
-                            rotationSet.addAll(memberNames);
-                          }
-                        });
-                      },
-                    ),
-                    if (useRotation)
-                      Wrap(
-                        spacing: 6,
-                        children: memberNames.map((name) {
-                          final active = rotationSet.contains(name);
-                          return FilterChip(
-                            label: Text(name, style: const TextStyle(fontSize: 12)),
-                            selected: active,
-                            selectedColor: const Color(0xFFF3D078).withOpacity(0.6),
-                            backgroundColor: Colors.white,
-                            onSelected: (val) {
-                              setDialogState(() {
-                                if (val) {
-                                  rotationSet.add(name);
-                                } else {
-                                  rotationSet.remove(name);
-                                }
-                              });
-                            },
-                          );
-                        }).toList(),
-                      ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFF3D078),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              ),
-              onPressed: () async {
-                final title = titelCtrl.text.trim();
-                if (title.isEmpty) return;
-                final interval = int.tryParse(intervalCtrl.text.trim()) ?? 1;
-                final safeInterval = interval < 1 ? 1 : interval;
-                final nextDue = ChoreItem.formatIso(
-                  DateTime(startDate.year, startDate.month, startDate.day),
-                );
-
-                final item = ChoreItem(
-                  id: existing?.id ?? 'local_new',
-                  titel: title,
-                  raum: raumCtrl.text.trim(),
-                  person: selectedPerson,
-                  rotation: useRotation && rotationSet.length > 1 ? rotationSet.toList() : const [],
-                  cycleType: cycleType,
-                  cycleInterval: safeInterval,
-                  cycleWeekday: cycleType == 'weekly' ? selectedWeekday : null,
-                  lastDoneAt: existing?.lastDoneAt,
-                  nextDueAt: nextDue,
-                );
-
-                Navigator.pop(ctx);
-                final err = await FamilyChoresStore.saveChore(
-                  familieCode: widget.familieCode,
-                  chore: item,
-                  isNew: !isEdit,
-                );
-                await _fetchAll();
-                if (mounted && err != null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      backgroundColor: const Color(0xFFE56B55),
-                      content: Text(_s.t('Lokal gespeichert (Cloud-Fehler: $err)', 'Saved locally (Cloud error: $err)')),
-                    ),
-                  );
-                }
-              },
-              child: Text(_s.t('Speichern', 'Save'), style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold)),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   void _openNoteEditor({Map<String, dynamic>? existing}) {
@@ -7655,6 +7404,579 @@ class NotizenScreenState extends State<NotizenScreen> {
     );
   }
 
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text.rich(
+                    TextSpan(
+                      text: _s.t('Notizen', 'Notes'),
+                      style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
+                      children: const [
+                        TextSpan(
+                          text: '.',
+                          style: TextStyle(color: Color(0xFFE5A93C)),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      if (widget.aiActive)
+                        Container(
+                          margin: const EdgeInsets.only(right: 4),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(color: const Color(0xFFF3D078), borderRadius: BorderRadius.circular(12)),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.auto_awesome, size: 12, color: Colors.black87),
+                              const SizedBox(width: 3),
+                              Text(_s.t('KI', 'AI'), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            ],
+                          ),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.refresh_rounded, size: 22),
+                        onPressed: _fetchAll,
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.settings_outlined, size: 22),
+                        onPressed: widget.onOpenSettings,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+              Text(
+                _s.t(
+                  '${_notes.length} Notizen • Code: ${widget.familieCode}',
+                  '${_notes.length} notes • Code: ${widget.familieCode}',
+                ),
+                style: const TextStyle(color: Colors.black54, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: _isLoading
+                    ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
+                    : RefreshIndicator(
+                        onRefresh: _fetchAll,
+                        child: _buildNotesList(),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        if (widget.aiActive)
+          Positioned(
+            right: 20,
+            bottom: 20,
+            child: GestureDetector(
+              onTap: openNewNoteEditor,
+              child: Container(
+                width: 42,
+                height: 42,
+                decoration: const BoxDecoration(
+                  color: Color(0xFFF3D078),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Color(0x221E222B),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: const Icon(Icons.add, size: 22, color: Colors.black87),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+// ==================== EIGENER PUTZPLAN SCREEN (AUFGABEN + STATISTIK) ====================
+class PutzplanScreen extends StatefulWidget {
+  final String familieCode;
+  final String meinName;
+  final String lang;
+  final bool aiActive;
+  final List<FamilyMember> familyMembers;
+  final VoidCallback onOpenSettings;
+
+  const PutzplanScreen({
+    super.key,
+    required this.familieCode,
+    required this.meinName,
+    required this.lang,
+    required this.aiActive,
+    required this.familyMembers,
+    required this.onOpenSettings,
+  });
+
+  @override
+  State<PutzplanScreen> createState() => PutzplanScreenState();
+}
+
+class PutzplanScreenState extends State<PutzplanScreen> {
+  void openNewChoreEditor() => _openChoreEditor();
+
+  int _subTabIndex = 0; // 0 = Aufgaben, 1 = Statistik
+  List<ChoreItem> _chores = [];
+  List<ChoreLogEntry> _logs = [];
+  String _choreFilter = 'Alle';
+  bool _isLoading = true;
+
+  bool get _isEn => widget.lang == 'en';
+  AppStrings get _s => AppStrings(_isEn);
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchAll();
+  }
+
+  Future<void> _fetchAll() async {
+    setState(() => _isLoading = true);
+    final results = await Future.wait([
+      FamilyChoresStore.loadChores(widget.familieCode),
+      FamilyChoresLogExt.loadLogs(widget.familieCode),
+    ]);
+    if (mounted) {
+      setState(() {
+        _chores = results[0] as List<ChoreItem>;
+        _logs = results[1] as List<ChoreLogEntry>;
+        _isLoading = false;
+      });
+    }
+  }
+
+  Color _colorForPerson(String name) {
+    final lower = name.trim().toLowerCase();
+    for (final m in widget.familyMembers) {
+      if (m.name.trim().toLowerCase() == lower) return m.color;
+    }
+    return const Color(0xFFE5A93C);
+  }
+
+  String _cycleLabel(ChoreItem c) {
+    switch (c.cycleType) {
+      case 'daily':
+        return _s.t('Täglich', 'Daily');
+      case 'interval_days':
+        return _s.t('Alle ${c.cycleInterval} Tage', 'Every ${c.cycleInterval} days');
+      case 'monthly':
+        return c.cycleInterval == 1
+            ? _s.t('Monatlich', 'Monthly')
+            : _s.t('Alle ${c.cycleInterval} Monate', 'Every ${c.cycleInterval} months');
+      case 'weekly':
+      default:
+        final wdIdx = ((c.cycleWeekday ?? 7) - 1).clamp(0, 6);
+        final wdName = _s.wochentageLang[wdIdx];
+        return c.cycleInterval == 1
+            ? _s.t('Jeden $wdName', 'Every $wdName')
+            : _s.t('Alle ${c.cycleInterval} Wo. ($wdName)', 'Every ${c.cycleInterval} wks ($wdName)');
+    }
+  }
+
+  Future<void> _completeChore(ChoreItem chore) async {
+    HapticFeedback.selectionClick();
+    final updated = chore.markCompleted();
+    final todayIso = ChoreItem.formatIso(DateTime.now());
+    final err = await FamilyChoresStore.saveChore(
+      familieCode: widget.familieCode,
+      chore: updated,
+      isNew: false,
+    );
+    final createdLogId = await FamilyChoresLogExt.addLogEntry(
+      familieCode: widget.familieCode,
+      choreId: chore.id,
+      titel: chore.titel,
+      person: chore.person,
+      erledigtAm: todayIso,
+    );
+    await _fetchAll();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: err == null ? const Color(0xFF1E222B) : const Color(0xFFE56B55),
+          content: Text(
+            err == null
+                ? _s.t(
+                    'Erledigt! Nächster Termin: ${updated.nextDueAt} (${updated.person})',
+                    'Done! Next due: ${updated.nextDueAt} (${updated.person})',
+                  )
+                : _s.t('Lokal gespeichert ($err)', 'Saved locally ($err)'),
+          ),
+          action: SnackBarAction(
+            label: _s.t('Rückgängig', 'Undo'),
+            textColor: const Color(0xFFF3D078),
+            onPressed: () async {
+              await FamilyChoresStore.saveChore(
+                familieCode: widget.familieCode,
+                chore: chore,
+                isNew: false,
+              );
+              if (createdLogId != null && createdLogId.isNotEmpty) {
+                await FamilyChoresLogExt.deleteLogEntry(
+                  familieCode: widget.familieCode,
+                  logId: createdLogId,
+                );
+              }
+              await _fetchAll();
+            },
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _skipChorePerson(ChoreItem chore) async {
+    HapticFeedback.selectionClick();
+    final updated = chore.skipCurrentPerson();
+    await FamilyChoresStore.saveChore(
+      familieCode: widget.familieCode,
+      chore: updated,
+      isNew: false,
+    );
+    await _fetchAll();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xFF1E222B),
+          content: Text(_s.t(
+            'Übersprungen! Jetzt dran: ${updated.person}',
+            'Skipped! Now assigned to: ${updated.person}',
+          )),
+        ),
+      );
+    }
+  }
+
+  void _openChoreEditor({ChoreItem? existing}) {
+    final isEdit = existing != null;
+    final titelCtrl = TextEditingController(text: existing?.titel ?? '');
+    final raumCtrl = TextEditingController(text: existing?.raum ?? '');
+    final intervalCtrl = TextEditingController(text: '${existing?.cycleInterval ?? 1}');
+
+    String cycleType = existing?.cycleType ?? 'weekly';
+    int selectedWeekday = existing?.cycleWeekday ?? DateTime.sunday;
+    DateTime startDate = existing != null
+        ? (DateTime.tryParse(existing.nextDueAt) ?? DateTime.now())
+        : DateTime.now();
+    String selectedPerson = existing?.person ??
+        (widget.familyMembers.isNotEmpty ? widget.familyMembers.first.name : widget.meinName);
+    final Set<String> rotationSet = existing != null && existing.rotation.isNotEmpty
+        ? existing.rotation.toSet()
+        : {};
+    bool useRotation = rotationSet.length > 1;
+
+    final memberNames = widget.familyMembers.isNotEmpty
+        ? widget.familyMembers.map((m) => m.name).toList()
+        : [widget.meinName];
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFFF6F4EE),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+          title: Text(
+            isEdit
+                ? _s.t('Aufgabe bearbeiten', 'Edit Chore')
+                : _s.t('Neue Putzaufgabe', 'New Chore'),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: titelCtrl,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Aufgabe (z. B. Bad putzen)', 'Task (e.g. Clean bathroom)'),
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: raumCtrl,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: InputDecoration(
+                      labelText: _s.t('Raum (optional, z. B. Bad)', 'Room (optional, e.g. Bathroom)'),
+                      filled: true,
+                      fillColor: Colors.white,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    _s.t('ZYKLUS', 'CYCLE'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ('daily', _s.t('Täglich', 'Daily')),
+                      ('weekly', _s.t('Wöchentlich', 'Weekly')),
+                      ('interval_days', _s.t('Alle X Tage', 'Every X days')),
+                      ('monthly', _s.t('Monatlich', 'Monthly')),
+                    ].map((entry) {
+                      final active = cycleType == entry.$1;
+                      return ChoiceChip(
+                        label: Text(entry.$2),
+                        selected: active,
+                        selectedColor: const Color(0xFFF3D078),
+                        backgroundColor: Colors.white,
+                        onSelected: (_) => setDialogState(() => cycleType = entry.$1),
+                      );
+                    }).toList(),
+                  ),
+                  if (cycleType == 'interval_days' || cycleType == 'weekly' || cycleType == 'monthly') ...[
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Text(
+                          cycleType == 'interval_days'
+                              ? _s.t('Alle', 'Every')
+                              : _s.t('Intervall', 'Interval'),
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 64,
+                          child: TextField(
+                            controller: intervalCtrl,
+                            keyboardType: TextInputType.number,
+                            textAlign: TextAlign.center,
+                            decoration: InputDecoration(
+                              isDense: true,
+                              filled: true,
+                              fillColor: Colors.white,
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          cycleType == 'interval_days'
+                              ? _s.t('Tage', 'days')
+                              : (cycleType == 'weekly' ? _s.t('Woche(n)', 'week(s)') : _s.t('Monat(e)', 'month(s)')),
+                          style: const TextStyle(fontSize: 13, color: Colors.black54),
+                        ),
+                      ],
+                    ),
+                  ],
+                  if (cycleType == 'weekly') ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      _s.t('Wochentag', 'Weekday'),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.black54),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      children: List.generate(7, (idx) {
+                        final wd = idx + 1;
+                        final active = selectedWeekday == wd;
+                        return ChoiceChip(
+                          label: Text(_s.wochentageKurz[idx], style: const TextStyle(fontSize: 12)),
+                          selected: active,
+                          selectedColor: const Color(0xFFE56B55).withOpacity(0.25),
+                          backgroundColor: Colors.white,
+                          onSelected: (_) => setDialogState(() => selectedWeekday = wd),
+                        );
+                      }),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  Text(
+                    isEdit
+                        ? _s.t('NÄCHSTER FÄLLIGKEITSTAG', 'NEXT DUE DATE')
+                        : _s.t('START-TAG', 'START DATE'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  GestureDetector(
+                    onTap: () async {
+                      final picked = await showDatePicker(
+                        context: ctx,
+                        initialDate: startDate,
+                        firstDate: DateTime(2020),
+                        lastDate: DateTime(2035),
+                      );
+                      if (picked != null) {
+                        setDialogState(() => startDate = picked);
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            _s.formatDayMonthYear(startDate),
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                          ),
+                          const Icon(Icons.calendar_today_rounded, size: 18, color: Color(0xFFE56B55)),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    _s.t('ZUSTÄNDIGE PERSON', 'ASSIGNED PERSON'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: memberNames.map((name) {
+                      final active = selectedPerson == name;
+                      final col = _colorForPerson(name);
+                      return ChoiceChip(
+                        avatar: CircleAvatar(backgroundColor: col, radius: 6),
+                        label: Text(name),
+                        selected: active,
+                        selectedColor: col.withOpacity(0.25),
+                        backgroundColor: Colors.white,
+                        onSelected: (_) => setDialogState(() => selectedPerson = name),
+                      );
+                    }).toList(),
+                  ),
+                  if (memberNames.length > 1) ...[
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: const Color(0xFFE56B55),
+                      title: Text(
+                        _s.t('Reihum rotieren', 'Rotate automatically'),
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(
+                        _s.t(
+                          'Wechselt nach jedem Abhaken automatisch zur nächsten Person',
+                          'Automatically assigns the next person after completion',
+                        ),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      value: useRotation,
+                      onChanged: (v) {
+                        setDialogState(() {
+                          useRotation = v;
+                          if (v && rotationSet.isEmpty) {
+                            rotationSet.addAll(memberNames);
+                          }
+                        });
+                      },
+                    ),
+                    if (useRotation)
+                      Wrap(
+                        spacing: 6,
+                        children: memberNames.map((name) {
+                          final active = rotationSet.contains(name);
+                          return FilterChip(
+                            label: Text(name, style: const TextStyle(fontSize: 12)),
+                            selected: active,
+                            selectedColor: const Color(0xFFF3D078).withOpacity(0.6),
+                            backgroundColor: Colors.white,
+                            onSelected: (val) {
+                              setDialogState(() {
+                                if (val) {
+                                  rotationSet.add(name);
+                                } else {
+                                  rotationSet.remove(name);
+                                }
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(_s.t('Abbrechen', 'Cancel'), style: const TextStyle(color: Colors.black54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFF3D078),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onPressed: () async {
+                final title = titelCtrl.text.trim();
+                if (title.isEmpty) return;
+                final interval = int.tryParse(intervalCtrl.text.trim()) ?? 1;
+                final safeInterval = interval < 1 ? 1 : interval;
+                final nextDue = ChoreItem.formatIso(
+                  DateTime(startDate.year, startDate.month, startDate.day),
+                );
+
+                final item = ChoreItem(
+                  id: existing?.id ?? 'local_new',
+                  titel: title,
+                  raum: raumCtrl.text.trim(),
+                  person: selectedPerson,
+                  rotation: useRotation && rotationSet.length > 1 ? rotationSet.toList() : const [],
+                  cycleType: cycleType,
+                  cycleInterval: safeInterval,
+                  cycleWeekday: cycleType == 'weekly' ? selectedWeekday : null,
+                  lastDoneAt: existing?.lastDoneAt,
+                  nextDueAt: nextDue,
+                );
+
+                Navigator.pop(ctx);
+                final err = await FamilyChoresStore.saveChore(
+                  familieCode: widget.familieCode,
+                  chore: item,
+                  isNew: !isEdit,
+                );
+                await _fetchAll();
+                if (mounted && err != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      backgroundColor: const Color(0xFFE56B55),
+                      content: Text(_s.t('Lokal gespeichert (Cloud-Fehler: $err)', 'Saved locally (Cloud error: $err)')),
+                    ),
+                  );
+                }
+              },
+              child: Text(_s.t('Speichern', 'Save'), style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildChoresView() {
     final todayIso = ChoreItem.formatIso(DateTime.now());
     final filterOptions = <String>[
@@ -7834,17 +8156,174 @@ class NotizenScreenState extends State<NotizenScreen> {
     );
   }
 
+  Widget _buildStatsView() {
+    final now = DateTime.now();
+    final monthPrefix = '${now.year}-${now.month.toString().padLeft(2, '0')}';
+    final monthLogs = _logs.where((l) => l.erledigtAm.startsWith(monthPrefix)).toList();
+
+    final Map<String, int> counts = {};
+    for (final m in widget.familyMembers) {
+      counts[m.name] = 0;
+    }
+    for (final l in monthLogs) {
+      final p = l.person.trim().isEmpty ? widget.meinName : l.person.trim();
+      counts[p] = (counts[p] ?? 0) + 1;
+    }
+    final sortedRanking = counts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    final maxCount = sortedRanking.isNotEmpty && sortedRanking.first.value > 0
+        ? sortedRanking.first.value
+        : 1;
+
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 70),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    _s.t('DIESER MONAT', 'THIS MONTH'),
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+                  ),
+                  Text(
+                    _s.t('${monthLogs.length} erledigt', '${monthLogs.length} done'),
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Color(0xFF2E8B57)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              ...sortedRanking.map((entry) {
+                final personColor = _colorForPerson(entry.key);
+                final ratio = entry.value / maxCount;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 9,
+                                height: 9,
+                                decoration: BoxDecoration(color: personColor, shape: BoxShape.circle),
+                              ),
+                              const SizedBox(width: 7),
+                              Text(entry.key, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                            ],
+                          ),
+                          Text(
+                            '${entry.value}',
+                            style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          value: entry.value == 0 ? 0.0 : ratio.clamp(0.06, 1.0),
+                          minHeight: 8,
+                          backgroundColor: const Color(0xFFEBE8DF),
+                          valueColor: AlwaysStoppedAnimation<Color>(personColor),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        Text(
+          _s.t('LETZTE AKTIVITÄTEN', 'RECENT ACTIVITY'),
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.black54),
+        ),
+        const SizedBox(height: 8),
+        if (_logs.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Center(
+              child: Text(
+                _s.t(
+                  'Noch keine erledigten Aufgaben protokolliert.\nHake eine Aufgabe ab, um die Statistik zu starten!',
+                  'No completed chores logged yet.\nCheck off a chore to start tracking!',
+                ),
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.black45, fontSize: 13),
+              ),
+            ),
+          )
+        else
+          ..._logs.take(30).map((log) {
+            final personColor = _colorForPerson(log.person);
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.check_circle_rounded, size: 20, color: Color(0xFF2E8B57)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          log.titel,
+                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                        ),
+                        Row(
+                          children: [
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(color: personColor, shape: BoxShape.circle),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '${log.person} • ${log.erledigtAm}',
+                              style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final bool isChores = _subTabIndex == 1;
-    final subtitleText = isChores
-        ? _s.t(
+    final bool isStats = _subTabIndex == 1;
+    final subtitleText = isStats
+        ? _s.t('${_logs.length} Einträge im Verlauf', '${_logs.length} logged completions')
+        : _s.t(
             '${_chores.length} Aufgaben • Code: ${widget.familieCode}',
             '${_chores.length} chores • Code: ${widget.familieCode}',
-          )
-        : _s.t(
-            '${_notes.length} Notizen • Code: ${widget.familieCode}',
-            '${_notes.length} notes • Code: ${widget.familieCode}',
           );
 
     return Stack(
@@ -7859,14 +8338,12 @@ class NotizenScreenState extends State<NotizenScreen> {
                 children: [
                   Text.rich(
                     TextSpan(
-                      text: isChores
-                          ? _s.t('Putzplan', 'Chores')
-                          : _s.t('Notizen', 'Notes'),
+                      text: _s.t('Putzplan', 'Chores'),
                       style: const TextStyle(fontSize: 32, fontWeight: FontWeight.w800, color: Color(0xFF1E222B)),
-                      children: [
+                      children: const [
                         TextSpan(
                           text: '.',
-                          style: TextStyle(color: isChores ? const Color(0xFF2E8B57) : const Color(0xFFE5A93C)),
+                          style: TextStyle(color: Color(0xFF2E8B57)),
                         ),
                       ],
                     ),
@@ -7920,7 +8397,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                           ),
                           alignment: Alignment.center,
                           child: Text(
-                            _s.t('Notizen', 'Notes'),
+                            _s.t('Aufgaben', 'Tasks'),
                             style: TextStyle(fontWeight: _subTabIndex == 0 ? FontWeight.bold : FontWeight.w500),
                           ),
                         ),
@@ -7937,7 +8414,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                           ),
                           alignment: Alignment.center,
                           child: Text(
-                            _s.t('Putzplan', 'Chores'),
+                            _s.t('Statistik', 'Stats'),
                             style: TextStyle(fontWeight: _subTabIndex == 1 ? FontWeight.bold : FontWeight.w500),
                           ),
                         ),
@@ -7952,7 +8429,7 @@ class NotizenScreenState extends State<NotizenScreen> {
                     ? const Center(child: CircularProgressIndicator(color: Color(0xFFE56B55)))
                     : RefreshIndicator(
                         onRefresh: _fetchAll,
-                        child: isChores ? _buildChoresView() : _buildNotesList(),
+                        child: isStats ? _buildStatsView() : _buildChoresView(),
                       ),
               ),
             ],
@@ -7963,7 +8440,7 @@ class NotizenScreenState extends State<NotizenScreen> {
             right: 20,
             bottom: 20,
             child: GestureDetector(
-              onTap: openNewNoteEditor,
+              onTap: openNewChoreEditor,
               child: Container(
                 width: 42,
                 height: 42,
